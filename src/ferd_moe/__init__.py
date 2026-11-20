@@ -8,15 +8,29 @@ from .install import (
     install_second_order_qwen,
     set_dense_only,
 )
+from .svd_init import (
+    build_layer_init,
+    fetch_layer_weights,
+    fetch_layer_weights_stream,
+    load_init,
+    orthogonality_report,
+    save_init,
+)
 
 __all__ = [
     "SecondOrderUpcycledMoeBlock",
+    "build_layer_init",
     "ckpt_context",
     "decayed_cumsum",
+    "fetch_layer_weights",
+    "fetch_layer_weights_stream",
     "find_decoder_layers",
     "full_attention_layer_indices",
     "greedy_stance_repulsion",
     "in_recompute",
     "install_second_order_qwen",
+    "load_init",
+    "orthogonality_report",
+    "save_init",
     "set_dense_only",
 ]
