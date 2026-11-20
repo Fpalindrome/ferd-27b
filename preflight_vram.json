@@ -1,0 +1,91 @@
+{
+  "env": {
+    "torch": "2.11.0+cu128",
+    "cuda_ok": true,
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "vram_total_MiB": 24576,
+    "vram_used_by_session_MiB": 1846,
+    "vram_free_MiB": 22730,
+    "transformers": "5.23.0",
+    "peft": "0.22.0",
+    "bitsandbytes": "0.50.2",
+    "accelerate": "1.16.0"
+  },
+  "config": {
+    "architecture": "Qwen3_5ForConditionalGeneration",
+    "num_hidden_layers": 64,
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "num_experts_in_spec_note": "dense MLP per layer",
+    "full_attention_layers": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39,
+      43,
+      47,
+      51,
+      55,
+      59,
+      63
+    ],
+    "full_attention_count": 16,
+    "linear_attention_count": 48,
+    "full_attention_interval": 4,
+    "gate_proj_shape": [
+      17408,
+      5120
+    ],
+    "has_vision_tower": true,
+    "mtp_layers": 1
+  },
+  "svd": {
+    "shard": "model-00001-of-00018.safetensors",
+    "tensor_key_used": "model.language_model.layers.3.mlp.gate_proj.weight",
+    "shape": [
+      17408,
+      5120
+    ],
+    "dtype_on_disk": "torch.bfloat16",
+    "download_s": 9.37,
+    "svd_lowrank_q": 128,
+    "svd_s": 2.9,
+    "svd_device": "cpu",
+    "sigma_top5": [
+      8.3,
+      5.5,
+      5.1,
+      4.8,
+      4.6
+    ],
+    "sigma_64": 2.6,
+    "sigma_128": 2.1,
+    "energy_frac_top64": 0.7066,
+    "energy_frac_top128": 1.0
+  },
+  "vram4bit": {
+    "load_s": 351.0,
+    "weights_vram_MiB": 16535,
+    "peak_forward_alloc_MiB": 17588,
+    "vram_free_after_forward_MiB": 0,
+    "mlp_class": "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5MLP",
+    "mlp_children": [
+      "gate_proj",
+      "up_proj",
+      "down_proj",
+      "act_fn"
+    ],
+    "logits_shape": [
+      1,
+      1024,
+      248320
+    ],
+    "target_module_prefix": "model.layers."
+  }
+}
