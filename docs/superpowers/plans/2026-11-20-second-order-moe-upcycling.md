@@ -124,7 +124,7 @@ def test_mask_shapes_and_votes_renormalized():
 
 def test_second_pick_avoids_redundant():
     # vanilla top-2 would be experts 0,1 (identical stance); repulsion picks 0,2
-    s = torch.tensor([[[10.0, 9.0, 0.0, -1.0]]])
+    s = torch.tensor([[[1.0, 0.9, 0.0, -1.0]]])
     e = torch.tensor([[[1.0, 0.0]], [[1.0, 0.0]], [[0.0, 1.0]], [[0.7, 0.7]]])
     st = e.unsqueeze(0) / e.norm(dim=-1, keepdim=True).unsqueeze(0)
     mask, _ = greedy_stance_repulsion(s, st, k=2, lam_r=1.0)
