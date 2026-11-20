@@ -2,6 +2,13 @@
 
 from .autopoietic import ckpt_context, decayed_cumsum, in_recompute
 from .block import SecondOrderUpcycledMoeBlock, greedy_stance_repulsion
+from .diagnostics import (
+    max_win_share,
+    mean_pairwise_cosine,
+    normalized_entropy,
+    per_layer_metrics,
+    spectral_norm,
+)
 from .install import (
     find_decoder_layers,
     full_attention_layer_indices,
@@ -30,7 +37,12 @@ __all__ = [
     "in_recompute",
     "install_second_order_qwen",
     "load_init",
+    "max_win_share",
+    "mean_pairwise_cosine",
+    "normalized_entropy",
     "orthogonality_report",
+    "per_layer_metrics",
     "save_init",
     "set_dense_only",
+    "spectral_norm",
 ]
