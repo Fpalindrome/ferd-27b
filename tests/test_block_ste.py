@@ -7,6 +7,7 @@ from torch.utils import checkpoint
 from conftest import SynthMLP
 from ferd_moe import autopoietic
 from ferd_moe import block as block_mod
+from ferd_moe import decayed_cumsum, greedy_stance_repulsion
 from ferd_moe.block import SecondOrderUpcycledMoeBlock
 
 D, I, N, R, K = 128, 256, 4, 8, 2
@@ -183,3 +184,60 @@ def test_zero_lora_delta_equals_dense():
     assert torch.allclose(out, trunk(x), atol=1e-4)
     assert float(block.last_mask.sum()) == pytest.approx(K, rel=1e-5)
     assert (block.last_mask > 0).any()
+
+
+def test_nonzero_lora_composition_matches_pinned_formula():
+    """Every expert delta interpolates against the PINNED dense output (§5.6), not
+    the partially composed row — otherwise a token's k>1 experts chain together."""
+    trunk, block = make_block(seed=15)
+    g = torch.Generator().manual_seed(21)
+    bands = {"gate_proj": ((R, D), (I, R)), "up_proj": ((R, D), (I, R)),
+             "down_proj": ((R, I), (D, R))}
+    state = {f"experts.{i}.{p}.{ab}": torch.randn(shape, generator=g) * 0.05
+             for i in range(N) for p, (a, b) in bands.items()
+             for ab, shape in (("A", a), ("B", b))}
+    state["struct_e"] = torch.randn(N, SMALL["d_e"], generator=g) * 0.05
+    block.apply_init(state)
+    block.eval()                        # prior stays zero: eval never moves state
+    x = make_x(seed=16)
+
+    with torch.no_grad():
+        out = block(x)
+        # Independent reference (§5.2 + §5.3 with prior = 0, since ema_win/rel_mem
+        # are still zero) and §5.6 deltas, recomputed here in plain code instead of
+        # read back out of the block, so both sides are not the same code path.
+        xs = x.float()
+        s = torch.einsum("btd,ned->btne", xs, block.observers)
+        sh = s / s.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        e = block.struct_e.view(1, 1, N, SMALL["d_e"]).expand(*x.shape[:2], N, SMALL["d_e"])
+        keys = torch.cat([s, e], dim=-1) @ block.W_k
+        L0 = (s @ block.W_q) @ keys.transpose(-1, -2) / SMALL["d_attn"] ** 0.5
+        scores = L0.mean(dim=-1)
+        mask1, _ = greedy_stance_repulsion(scores, sh, K, block.lam_r)
+        fatigue = block.alpha_f * decayed_cumsum(mask1, block.gamma_tok)
+        scores2 = scores - fatigue / (1 + fatigue.mean(dim=(1, 2), keepdim=True))
+        mask, votes_hard = greedy_stance_repulsion(scores2, sh, K, block.lam_r)
+        assert torch.allclose(block.last_mask, mask.mean(dim=(0, 1)), atol=1e-6), \
+            "reference selection does not reproduce the block's mask; test proves nothing"
+        assert int((mask.sum(-1) == K).sum()) > 0, "no token picked k experts"
+
+        dense = trunk(x).float()
+        expected = dense.clone()
+        for i in range(N):
+            sel = mask[..., i] > 0
+            if not bool(sel.any()):
+                continue
+            xt, x32 = x[sel], x[sel].float()
+            hg = (trunk.gate_proj(xt).float()
+                  + (x32 @ block.lora_A_gate[i].T) @ block.lora_B_gate[i].T)
+            hu = (trunk.up_proj(xt).float()
+                  + (x32 @ block.lora_A_up[i].T) @ block.lora_B_up[i].T)
+            h = trunk.act_fn(hg) * hu
+            y_i = (trunk.down_proj(h.to(xt.dtype)).float()
+                   + (h @ block.lora_A_down[i].T) @ block.lora_B_down[i].T)
+            expected[sel] = expected[sel] + votes_hard[..., i][sel, None] * (y_i - dense[sel])
+
+    ATOL = 1e-5
+    assert torch.allclose(out.float(), expected, atol=ATOL)
+    # the expert contributions must dwarf the tolerance, else allclose is vacuous
+    assert (out.float() - dense).abs().max() > 20 * ATOL

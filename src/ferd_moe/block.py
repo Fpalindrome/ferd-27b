@@ -221,18 +221,33 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
 
         Base projections run through the frozen trunk (which may be bf16/NF4 and
         so cannot see fp32 input); LoRA products and the SwiGLU recombination run
-        in fp32.  The ``- y_dense`` residual is applied by the caller.
+        in fp32.  The interpolation against the dense output is applied by the
+        caller (§5.6), against the *pinned* dense row, never a running sum.
         """
         x32 = xt.float()
         g = self.trunk.gate_proj(xt).float() + (x32 @ self.lora_A_gate[i].T) @ self.lora_B_gate[i].T
         u = self.trunk.up_proj(xt).float() + (x32 @ self.lora_A_up[i].T) @ self.lora_B_up[i].T
-        h = F.silu(g) * u
+        h = self.trunk.act_fn(g) * u
         return self.trunk.down_proj(h.to(xt.dtype)).float() + (h @ self.lora_A_down[i].T) @ self.lora_B_down[i].T
 
     # -- forward ---------------------------------------------------------------
 
     def forward(self, x: Tensor) -> Tensor:
-        """[B, T, hidden] -> [B, T, hidden] (spec §5 diagram)."""
+        """[B, T, hidden] -> [B, T, hidden] (spec §5 diagram).
+
+        Replay safety (R6b): the prior snapshot ``ema_win_prev``/``rel_mem_prev``
+        is a per-block last-write-wins register, so this block is safe to replay
+        only while at most one of its checkpointed forwards is unreversed.
+        Interleaved micro-batching (HF ``activation_checkpointing_enable``, which
+        reverses each micro-batch before the next) is fine; running *all*
+        micro-batch forwards and only then their backwards is NOT — a later
+        forward overwrites the snapshot an earlier replay reads.  Equally,
+        ``use_reentrant=True`` ignores ``context_fn`` entirely, so ``in_recompute()``
+        never trips and autopoietic state is silently double-written.
+
+        ``set_dense_only(True)`` returns ``trunk(x)`` directly, which also skips
+        the ``last_mask`` diagnostic write: ``last_mask`` keeps its previous value.
+        """
         if self._dense_only:
             return self.trunk(x)
         if x.dim() != 3:
@@ -278,6 +293,12 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         w = votes_hard + (votes_soft - votes_soft.detach())
 
         out = self.trunk(x).float().reshape(-1, hidden)                # dense main path
+        # §5.6: every delta interpolates its row against the PINNED dense output,
+        # never against the running sum.  With k > 1 a chained `(y_i - out)` target
+        # makes expert j see expert i's contribution and scales its gradient by
+        # Π(1 - w_i).  The clone is cheap: it replaces the k gathered copies torch
+        # would otherwise save for backward.
+        dense_ref = out.clone()
         mask_flat, w_flat = mask.reshape(-1, N), w.reshape(-1, N)
         x_flat = x.reshape(-1, hidden)
         for i in range(N):
@@ -287,7 +308,7 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
             y_i = checkpoint.checkpoint(
                 partial(self._expert_delta, i), x_flat[sel], use_reentrant=False
             )
-            out[sel] = out[sel] + w_flat[sel, i, None] * (y_i - out[sel])
+            out[sel] = out[sel] + w_flat[sel, i, None] * (y_i - dense_ref[sel])
 
         self.last_mask = mask.detach().mean(dim=(0, 1))                # dev 7: every forward
         if self.training and not in_recompute():                       # §5.3 clock rule
