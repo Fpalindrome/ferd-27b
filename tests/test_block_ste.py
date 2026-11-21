@@ -241,3 +241,104 @@ def test_nonzero_lora_composition_matches_pinned_formula():
     assert torch.allclose(out.float(), expected, atol=ATOL)
     # the expert contributions must dwarf the tolerance, else allclose is vacuous
     assert (out.float() - dense).abs().max() > 20 * ATOL
+# --------------------------------------------------------------------------- #
+# §5.4 popularity prior. The prior reads the UNIT-MAX renormalized memory
+# R̂ = R / max(R.max(), ε), never the raw EMA. The fixture below zeroes W_q, so
+# the attention logits are exactly zero and the §5.4 prior is the *only* live
+# selection signal — which makes the prior vector directly observable in the
+# scores handed to greedy.
+#
+# Fixture math (hand-derivable):
+#   R = [[0.50, 0.00, 0.00],          ê = [0.9, 0.1, 0.4]
+#        [0.25, 0.50, 0.00],          κ_R = 0.3, α_e = 0.2
+#        [0.00, 0.50, 0.50]]
+#   R̂ = R / 0.5  ->  colmean(R̂) = [1/2, 2/3, 1/3]
+#   spec prior = -0.3 * [1/2, 2/3, 1/3] - 0.2 * ê = [-0.33, -0.22, -0.18]
+#   raw-prior bug: colmean(R) = [1/4, 1/3, 1/6]
+#               -> [-0.255, -0.12, -0.13]   (different vector, violates §5.4)
+# --------------------------------------------------------------------------- #
+
+PRIOR_N = 3
+PRIOR_R = torch.tensor(
+    [
+        [0.50, 0.00, 0.00],
+        [0.25, 0.50, 0.00],
+        [0.00, 0.50, 0.50],
+    ]
+)
+PRIOR_EMA = torch.tensor([0.9, 0.1, 0.4])
+
+
+def make_prior_block(seed=0, r_mem=PRIOR_R, kappa_R=0.3, alpha_e=0.2, lam_r=1.0):
+    """Train-mode N=3 block with pre-seeded ê/R and zeroed attention logits."""
+    torch.manual_seed(seed)
+    trunk = SynthMLP(d=D, i=I)
+    block = SecondOrderUpcycledMoeBlock(
+        trunk, num_experts=PRIOR_N, rank=R, hidden_size=D, intermediate_size=I,
+        top_k=K, kappa_R=kappa_R, alpha_e=alpha_e, lam_r=lam_r, **SMALL,
+    )
+    block.train()
+    with torch.no_grad():
+        block.W_q.zero_()                    # scores == 0 -> prior is all of it
+        block.rel_mem.copy_(r_mem)
+        block.ema_win.copy_(PRIOR_EMA)
+    return block
+
+
+def forward_capture(block, x):
+    """Run ``block(x)`` with greedy spied; return (pass-1 scores, stances, mask)."""
+    seen = {}
+    real = block_mod.greedy_stance_repulsion
+
+    def spy(scores, stances_l2, k, lam_r=1.0):
+        if "scores" not in seen:                 # pass 1: scores + prior, no fatigue
+            seen["scores"] = scores.detach().clone()
+            seen["stances"] = stances_l2.detach().clone()
+            seen["k"] = k
+            seen["lam_r"] = lam_r
+        return real(scores, stances_l2, k, lam_r)
+
+    block_mod.greedy_stance_repulsion = spy
+    try:
+        mask = block(x)
+    finally:
+        block_mod.greedy_stance_repulsion = real
+    return seen["scores"], seen["stances"], mask, seen["k"], seen["lam_r"]
+
+
+def prior_fixture_prior(block, scale=1.0):
+    """The prior a *raw* colmean would produce (the §5.4 bug), at R scale."""
+    return -block.kappa_R * (PRIOR_R * scale).mean(0) - block.alpha_e * PRIOR_EMA
+
+
+def test_prior_reads_unit_max_renormalized_memory():
+    """§5.4: the prior is built from R̂ = R / max(R.max, ε), not the raw EMA."""
+    x = make_x(seed=11, T=8)
+    block = make_prior_block()
+    scores, _, _, _, _ = forward_capture(block, x)
+
+    rel_hat = PRIOR_R / PRIOR_R.max()
+    expected = -block.kappa_R * rel_hat.mean(0) - block.alpha_e * PRIOR_EMA
+    # logits are zeroed, so every pass-1 score row *is* the prior vector
+    assert torch.equal(scores, expected.view(1, 1, PRIOR_N).expand_as(scores))
+    # the fixture must actually exercise the prior: nonzero and non-uniform
+    assert expected.abs().max().item() > 1e-3
+    assert (expected.max() - expected.min()).item() > 1e-3
+    # ... and the raw-colmean bug would have produced a materially different one
+    assert not torch.allclose(scores[0, 0], prior_fixture_prior(block), atol=1e-3)
+
+
+def test_prior_is_invariant_to_rel_mem_scale():
+    """§5.4: doubling R leaves the prior bit-identical — it reads R̂, not R.
+
+    A raw colmean would double the prior's spread instead, silently strengthening
+    selection pressure as the λ_R EMA accumulates attention mass over a run.
+    """
+    x = make_x(seed=11, T=8)
+    base = make_prior_block()
+    doubled = make_prior_block(r_mem=PRIOR_R * 2.0)
+
+    scores_a, _, mask_a, _, _ = forward_capture(base, x)
+    scores_b, _, mask_b, _, _ = forward_capture(doubled, x)
+    assert torch.equal(scores_a, scores_b)       # prior depends on shape, not scale
+    assert torch.equal(mask_a, mask_b)           # so selection is unchanged too

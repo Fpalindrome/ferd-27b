@@ -86,9 +86,11 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
     ``N`` with per-token masked gather, so at most ``k`` deltas exist at a time
     (deviation 4 — never materializes ``[N, T, intermediate]``).
 
-    State: ``ema_win`` (ê), ``rel_mem`` (R̂), ``diag_win_counts`` and ``struct_e``
-    are persistent buffers, written only in training mode and only outside a
-    recompute (§5.3 clock rule), so a ``state_dict`` round-trip preserves them.
+    State: ``ema_win`` (ê), ``rel_mem`` (the raw R — §5.4's prior renormalizes it
+    to unit max, the buffer itself keeps the scale), ``diag_win_counts`` and
+    ``struct_e`` are persistent buffers, written only in training mode and only
+    outside a recompute (§5.3 clock rule), so a ``state_dict`` round-trip
+    preserves them.
     ``last_mask`` and the prior snapshot are non-persistent: the former is a
     diagnostic written on *every* forward (deviation 7), the latter exists so the
     selection prior is the state as of the *start* of the step, which keeps an
@@ -186,7 +188,7 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         self._dense_only = bool(flag)
 
     def reset_autopoietic_state(self) -> None:
-        """Zero ê, R̂, diag counters (spec §5.5); eval passes call this first."""
+        """Zero ê, R, diag counters (spec §5.5); eval passes call this first."""
         with torch.no_grad():
             self.ema_win.zero_()
             self.rel_mem.zero_()
@@ -280,7 +282,14 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         if not in_recompute():
             self.ema_win_prev.copy_(self.ema_win)
             self.rel_mem_prev.copy_(self.rel_mem)
-        prior = -self.kappa_R * self.rel_mem_prev.mean(0) - self.alpha_e * self.ema_win_prev
+        # §5.4: the popularity prior reads the UNIT-MAX renormalized memory
+        # R̂ = R / max(R.max(), ε) — the prior depends on R's *shape*, not on how
+        # much attention mass the run has accumulated so far (raw colmeans grow
+        # with R.max, so a longer run would silently get a stronger prior).  The
+        # buffer itself stays the raw λ_R EMA, so a checkpoint round-trip keeps
+        # the scale.  ε-clamped: an untrained layer has R == 0 and gets prior 0.
+        rel_hat = self.rel_mem_prev / self.rel_mem_prev.max().clamp_min(1e-12)
+        prior = -self.kappa_R * rel_hat.mean(0) - self.alpha_e * self.ema_win_prev
         mask1, _ = greedy_stance_repulsion(scores + prior, sh, k, self.lam_r)
         fatigue = self.alpha_f * decayed_cumsum(mask1.detach(), self.gamma_tok)
         fatigue = fatigue / (1 + fatigue.mean(dim=(1, 2), keepdim=True))  # §5.2 scaling

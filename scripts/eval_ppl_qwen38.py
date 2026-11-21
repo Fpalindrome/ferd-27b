@@ -86,9 +86,11 @@ from transformers import (  # noqa: E402
 )
 
 # Mirrors scripts/train_qwen38_3090.py ADAPTER_KEYS verbatim (same repo, same
-# artifact): block-owned trainable tensors + struct_e, which is registered as a
-# buffer but trained (§7).  load_adapters asserts the file's key set equals
-# this tuple — the allowlist is checked, not assumed.
+# artifact): every block-owned tensor the run owns — the trainable observers /
+# LoRA factors, the fixed routing projections W_q / W_k (§5 deviation 6), and
+# struct_e, frozen §6 key material that is registered as a buffer and must still
+# round-trip through the artifact (final review F3).  load_adapters asserts the
+# file's key set equals this tuple — the allowlist is checked, not assumed.
 ADAPTER_KEYS = (
     "observers",
     "W_q",

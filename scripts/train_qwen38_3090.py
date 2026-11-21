@@ -3,15 +3,17 @@
 
 One RTX 3090, 24 GiB.  The 27B trunk stays frozen in NF4 (``bitsandbytes`` 4-bit,
 16.5 GiB of weights measured in the Task 8 preflight) and only the installed
-blocks' fp32 tensors train — ``observers``, the six LoRA factors and
-``struct_e``: 180.4M parameters, 722 MB in fp32.  Each block's fixed projections
-``W_q``/``W_k`` ship as ``requires_grad=False`` parameters and stay out of the
-optimizer.  Autopoietic buffers (``ema_win``,
+blocks' fp32 tensors train — ``observers`` and the six LoRA factors: 180.4M
+parameters, 722 MB in fp32.  The fixed projections ``W_q``/``W_k`` ship as
+``requires_grad=False`` parameters and ``struct_e`` is frozen key material (§6),
+so all three stay out of the optimizer.  Autopoietic buffers (``ema_win``,
 ``rel_mem``, ``diag_win_counts`` and the ``*_prev`` shadows) never enter the
 optimizer and never enter ``adapters.pt``: they are a *consequence* of the data
 order, not parameters, so saving them would pretend a resumed run had seen the
-same sequence.  They are also per-step working state (spec §5.1), so
-``model.set_autopoietic_reset()`` closes every optimizer step.
+same sequence.  ``ê`` and ``R`` are cross-call state (spec §5.3) and therefore
+survive every optimizer step — the run zeroes them once, at start.  Per-pass
+resets belong to deterministic eval only (§5.5); the in-loop PPL probe needs
+none because a block never ages state while ``self.training`` is False.
 
 Memory: activations are checkpointed through ``ferd_moe.autopoietic.ckpt_context``
 so the replay during backward cannot double-count a step's expert wins (§5.3
@@ -104,10 +106,10 @@ DEFAULT_INIT = REPO_DIR / "runs" / "init" / "init_N8_r16.safetensors"
 DEFAULT_OUT = REPO_DIR / "runs" / "train"
 DEFAULT_DATA_CACHE = REPO_DIR / "runs" / "data" / "wikitext2_train_1024.pt"
 
-# Block-owned tensors that are parameters of the run.  ``struct_e`` is in the
-# list although it is registered as a *buffer* (Task 5) — it is trained, so it
-# is saved, and it has to be handed to the optimizer by name (it is absent from
-# ``model.parameters()``).
+# Block-owned tensors the run owns.  ``struct_e`` is in the list although it is
+# registered as a *buffer* (Task 5): it is SVD-derived key material (§6), so it
+# must round-trip through ``adapters.pt`` — but it stays frozen (final review
+# F3) and is never handed to the optimizer.
 ADAPTER_KEYS = (
     "observers",
     "W_q",
@@ -192,7 +194,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--lr-adapter", dest="lr_adapter", type=float, default=1e-4,
                     help="LR for the LoRA factors")
     ap.add_argument("--lr-observer", dest="lr_observer", type=float, default=5e-4,
-                    help="LR for observers / W_q / W_k / struct_e")
+                    help="LR for the observer bank (W_q / W_k / struct_e stay frozen, §6)")
     ap.add_argument("--warmup", type=float, default=0.03,
                     help="linear LR warmup as a fraction of --steps")
     ap.add_argument("--max-grad-norm", dest="max_grad_norm", type=float, default=1.0)
@@ -484,15 +486,13 @@ def install_adapter(model, init_state, manifest, lr_adapter: float, lr_observer:
             param.requires_grad_(False)
             frozen += 1
 
-    # struct_e is a buffer, so it is invisible to model.parameters(); making it
-    # trainable *after* install/init (apply_init writes it with copy_).
-    for _, block in blocks:
-        block.struct_e.requires_grad_(True)
-
+    # ``struct_e`` stays out of the trainable set (final review F3): §6 pins it as
+    # frozen key material and §11 has no deviation that trains it.  It is still a
+    # buffer rather than a Parameter, so it round-trips through ``adapters.pt``
+    # and ``load_adapters`` restores it — it just never receives a gradient.
     train = [p for p in model.parameters() if p.requires_grad]
-    train += [block.struct_e for _, block in blocks]
     n_param = sum(p.numel() for p in train)
-    expected = stats["trainable_params"] + sum(b.struct_e.numel() for _, b in blocks)
+    expected = stats["trainable_params"]
     if n_param != expected:
         raise AssertionError(f"trainable numel {n_param} != expected {expected}")
 
@@ -734,7 +734,11 @@ def main(argv=None) -> int:
         group.setdefault("initial_lr", group["lr"])
     scheduler = LambdaLR(optimizer, lambda s: lr_scale(s, warmup_steps, args.steps),
                          last_epoch=start_step - 1)
-    model.set_autopoietic_reset()  # §5.1: per-step working state starts empty
+    # §5.3: ê / R are cross-call persistent state, so this is the run's *only*
+    # reset — the point where the run's own history starts (deviation: a resumed
+    # run still starts its prior history here, matching the fresh-run semantics
+    # the adapters.pt contract establishes for the autopoietic buffers).
+    model.set_autopoietic_reset()
 
     train_starts, eval_starts = window_batches(data, args.seq, args.eval_windows, args.seed)
     model.train()
@@ -752,6 +756,10 @@ def main(argv=None) -> int:
         "warmup_steps": warmup_steps, "accum": args.accum, "seq": args.seq,
         "layers": stats["target_layers"], "n_experts": manifest["n"], "top_k": top_k,
         "rank": manifest["rank"], "block_kwargs": stats["block_kwargs"],
+        # §5.3 ages ê / R once per *forward* and an optimizer step is ``accum``
+        # forwards, so the decay one update actually sees is the composition.
+        "beta": blocks[0][1].beta,
+        "beta_eff_per_opt_step": round(blocks[0][1].beta ** args.accum, 6),
         "trainable_params": sum(p.numel() for p in train),
         "trainable_MB": round(sum(p.numel() for p in train) * 4 / 1e6, 1),
         "eval_windows": len(eval_starts), "train_windows": len(train_starts),
@@ -854,7 +862,9 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                                                 "lr": optimizer.param_groups[0]["lr"],
                                                 "lr_observer": optimizer.param_groups[1]["lr"]})
                 optimizer.zero_grad(set_to_none=True)
-                model.set_autopoietic_reset()
+                # No reset here (and none per step, §5.3): the skipped step's
+                # forwards really did age ê / R, and the routing they observed was
+                # real — rewinding it would pretend the step never happened.
                 continue
 
             optimizer.step()
@@ -897,9 +907,6 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                 histogram(run_dir, step, blocks)
             if ((step + 1) % args.save_every == 0 or step == args.steps - 1):
                 save_adapters(adapters_path, blocks, step + 1, args, manifest, stats=stats)
-
-            # §5.1: autopoietic state is per-step working state.
-            model.set_autopoietic_reset()
 
     except Exception as exc:  # noqa: BLE001 - classified right below
         if not _is_oom(exc):
