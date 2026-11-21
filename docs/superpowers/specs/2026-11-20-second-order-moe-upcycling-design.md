@@ -278,7 +278,8 @@ default is **r=16**, `--r 32` available. N=16 is likewise supported, default **8
   (no install), upcycled-dense-only (ablation), upcycled-full; WikiText-2-test +
   C4-val first 64 k tokens, seq 2048, reset autopoietic state per pass;
   emits table + per-layer expert-utilization and R heatmaps.
-- **Success gate**: upcycled ≤ baseline + 0.15 PPL; H ≥ 0.85·log₂N; mean stance
+- **Success gate**: upcycled ≤ baseline + 0.15 PPL; H ≥ 0.85·log₂N (H normalized
+  by log₂N, i.e. ≥ 0.85); mean stance
   cosine ≤ 0.3; no expert > 50 % of wins (train log, not enforced by loss).
 
 ## 10. Verification suite

@@ -31,7 +31,8 @@ EXPECTED — the script must still run end-to-end and never crash):
                  chosen --configs never produce -> gate status "skipped"
                  (never a failure), so `make eval-func` step 1 exits 0.
     determinism  the full double pass above.
-    h_mean       final-100-step mean H_mean of --train-log >= 0.85*log2(N).
+    h_mean       final-100-step mean H_mean of --train-log >= 0.85.  H_mean is
+                 ALREADY normalized by log2 N in diagnostics (uniform = 1.0).
     max_share    final-100-step mean max_share_mean <= 0.50.
     stance_cos   per-layer mean pairwise cosine of observer banks <= 0.30
                  (diagnostics.mean_pairwise_cosine; one probe batch, eval mode
@@ -267,10 +268,13 @@ def build_or_load_wikitext_test(args, tokenizer) -> torch.Tensor:
 def build_or_load_c4_val(args, tokenizer) -> torch.Tensor:
     """First ``--c4-tokens`` tokens of the C4 en **validation** split, streamed.
 
-    Streaming stops once a conservative lower bound on the packed token count
-    (documents joined with a blank line, one tokenization — same packing rule as
-    WikiText here and the training script) exceeds the request, then the stream
-    is truncated to exactly ``--c4-tokens``. The cache key contains the token
+    Streaming stops once the TRUE per-document token count (documents joined
+    with a blank line, one final tokenization — same packing rule as WikiText
+    here and the training script) reaches the request; per-doc sums and the
+    joined encoding can differ by a few boundary tokens, so the stream then
+    tops up from the same iterator until the joined encoding really holds the
+    request, and the result is truncated to exactly ``--c4-tokens``.
+    The cache key contains the token
     count because it is part of the measured contract; requesting a different
     count builds a different cache instead of reinterpreting an old one.
     """
@@ -287,19 +291,35 @@ def build_or_load_c4_val(args, tokenizer) -> torch.Tensor:
     from datasets import load_dataset
     print(f"[data] streaming {C4_REPO}:{C4_CONFIG} validation for {args.c4_tokens:,} tokens",
           flush=True)
-    docs, est_tokens = [], 0
-    for ex in load_dataset(C4_REPO, C4_CONFIG, split="validation", streaming=True):
+    docs, true_tokens = [], 0
+    stream = iter(load_dataset(C4_REPO, C4_CONFIG, split="validation", streaming=True))
+    while true_tokens < args.c4_tokens:
+        ex = next(stream, None)
+        if ex is None:
+            break
         text = ex.get("text", "")
         if not text.strip():
             continue
         docs.append(text)
-        est_tokens += max(1, len(text) // 3)  # >= 3 chars/token: under-estimate, stream more
-        if est_tokens >= args.c4_tokens:
-            break
+        # TRUE per-document token counts: the old len(text)//3 heuristic
+        # over-counted (production Qwen tokenizer ~4.34 chars/token on English
+        # prose), so the loop broke early and the exact guard below aborted the
+        # whole eval with "yielded only N tokens" on any real corpus.
+        true_tokens += len(tokenizer(text)["input_ids"])
     ids = torch.tensor(tokenizer("\n\n".join(docs))["input_ids"], dtype=torch.long).view(1, -1)
-    if int(ids.numel()) < args.c4_tokens:
-        raise ValueError(f"C4 validation stream yielded only {ids.numel():,} tokens of the "
-                         f"requested {args.c4_tokens:,}; lower --c4-tokens")
+    while int(ids.numel()) < args.c4_tokens:
+        # per-doc sums and the joined encoding differ by a few separator/
+        # boundary tokens; top up from the live stream instead of trusting
+        # either count.
+        ex = next(stream, None)
+        if ex is None:
+            raise ValueError(f"C4 validation stream yielded only {ids.numel():,} tokens of "
+                             f"the requested {args.c4_tokens:,}; lower --c4-tokens")
+        text = ex.get("text", "")
+        if not text.strip():
+            continue
+        docs.append(text)
+        ids = torch.tensor(tokenizer("\n\n".join(docs))["input_ids"], dtype=torch.long).view(1, -1)
     ids = ids[:, :args.c4_tokens].contiguous()
     _save_stream_cache(cache, ids, label, str(args.checkpoint))
     print(f"[data] wrote {cache}: {ids.numel():,} tokens", flush=True)
@@ -483,8 +503,11 @@ def load_adapters(path: Path, blocks, expect: dict) -> dict:
                          "(written by scripts/train_qwen38_3090.py)")
     saved, meta = blob["blocks"], blob["manifest"]
     want_layers = [layer for layer, _ in blocks]
-    if sorted(int(k) for k in saved) != sorted(want_layers):
-        raise ValueError(f"{path}: layers {sorted(int(k) for k in saved)} != installed "
+    bad_keys = sorted(repr(k) for k in saved if type(k) is not int)
+    if bad_keys:
+        raise ValueError(f"{path}: 'blocks' keys must be int layer ids, got {bad_keys}")
+    if sorted(saved) != sorted(want_layers):
+        raise ValueError(f"{path}: layers {sorted(saved)} != installed "
                          f"{sorted(want_layers)} — wrong artifact for this checkpoint")
 
     allowed = set(ADAPTER_KEYS)
@@ -708,24 +731,35 @@ def _record(out_dir: Path, config: str, args, results: dict, **extra) -> None:
     print(f"[record] {path}", flush=True)
 
 
-def read_ref_ppl(out_dir: Path, ref: str, seq: int, dataset: str):
-    """PPL of ``ref`` from an earlier run — only if recorded at this exact --seq.
+def read_ref_ppl(out_dir: Path, ref: str, seq: int, dataset: str,
+                 checkpoint: str, trunk_linear: str):
+    """PPL of ``ref`` from an earlier run — only if it describes THIS run's model.
 
-    Cross-length PPL comparison would silently break the gate, so a seq-mismatched
-    reference counts as absent and the gate is skipped, not evaluated wrongly.
+    A recorded PPL is comparable across runs only for the same model at the same
+    length, so a reference from a different --seq, --checkpoint, or trunk
+    quantization (4-bit vs --no-4bit) counts as ABSENT: the gate is skipped
+    instead of silently comparing two different models.  Anything unparseable
+    or missing recorded fields is likewise treated as absent (skipped), never a
+    crash — same policy as an unreadable file.
     """
     path = _record_path(out_dir, ref)
     if not path.exists():
         return None
     try:
         blob = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        print(f"[gate] WARNING: {path} unreadable; treating {ref} reference as absent",
-              flush=True)
+        ppl = blob["datasets"][dataset]["ppl"]
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+        print(f"[gate] WARNING: {path} unreadable or malformed; treating {ref} "
+              "reference as absent", flush=True)
         return None
-    if blob.get("seq") != seq:
+    if (blob.get("seq") != seq or blob.get("checkpoint") != checkpoint
+            or blob.get("trunk_linear") != trunk_linear):
+        print(f"[gate] WARNING: {path} was recorded at seq={blob.get('seq')!r} "
+              f"checkpoint={blob.get('checkpoint')!r} "
+              f"trunk_linear={blob.get('trunk_linear')!r}; not comparable to this run — "
+              "treating reference as absent", flush=True)
         return None
-    return blob["datasets"][dataset]["ppl"]
+    return ppl
 
 
 def build_determinism(first: dict, second: dict) -> dict:
@@ -741,11 +775,15 @@ def build_determinism(first: dict, second: dict) -> dict:
     return out
 
 
-def train_log_gates(path: str, n_experts: int) -> list:
+def train_log_gates(path: str) -> list:
     """H_mean / max_share_mean gates over the final 100 logged steps.
 
     Grad-norm skip steps log neither field (and shorter smoke runs simply have
     fewer rows); both windows are the last ``min(100, available)`` values.
+    ``H_mean`` is produced ALREADY normalized by log2 N (diagnostics.
+    normalized_entropy: a uniform distribution is exactly 1.0), so the gate is
+    the bare fraction 0.85 — multiplying by log2 N here would make it
+    permanently unreachable (2.55 for N=8 against a max of 1.0).
     """
     h_vals, m_vals = [], []
     with open(path, encoding="utf-8") as fh:
@@ -765,15 +803,15 @@ def train_log_gates(path: str, n_experts: int) -> list:
                     sink.append(float(v))
     entries = []
     h = h_vals[-TRAIN_LOG_WINDOW:]
-    h_lim = H_FRACTION * math.log2(n_experts)
     if not h:
-        entries.append(_gate("h_mean", "fail", None, round(h_lim, 4),
+        entries.append(_gate("h_mean", "fail", None, H_FRACTION,
                              f"{path}: no finite H_mean values"))
     else:
         hv = sum(h) / len(h)
-        entries.append(_gate("h_mean", "pass" if hv >= h_lim else "fail", round(hv, 4),
-                             round(h_lim, 4),
-                             f"mean of last {len(h)} logged steps; N={n_experts}"))
+        entries.append(_gate("h_mean", "pass" if hv >= H_FRACTION else "fail", round(hv, 4),
+                             H_FRACTION,
+                             f"normalized H (uniform=1.0) >= {H_FRACTION}; "
+                             f"mean of last {len(h)} logged steps"))
     m = m_vals[-TRAIN_LOG_WINDOW:]
     if not m:
         entries.append(_gate("max_share", "fail", None, MAX_SHARE_GATE,
@@ -796,7 +834,7 @@ def stance_cos_gate(cosine: dict) -> dict:
 
 
 def build_gates(args, results: dict, determinism, probe, out_dir: Path,
-                manifest: dict) -> list:
+                manifest: dict, quant_kind: str) -> list:
     gates = []
     if determinism is not None:
         gates.append(_gate(
@@ -814,9 +852,10 @@ def build_gates(args, results: dict, determinism, probe, out_dir: Path,
             if ref in results:
                 ref_ppl, src = results[ref][ds]["ppl"], "measured in this run"
             else:
-                ref_ppl = read_ref_ppl(out_dir, ref, args.seq, ds)
+                ref_ppl = read_ref_ppl(out_dir, ref, args.seq, ds,
+                                       str(args.checkpoint), quant_kind)
                 src = (f"runs/eval/ppl_{ref}.json @ seq={args.seq}" if ref_ppl is not None
-                       else f"no seq={args.seq} record for {ref}")
+                       else f"no comparable seq={args.seq} record for {ref}")
             if ref_ppl is None:
                 gates.append(_gate(name, "skipped", None, PPL_GATE, src))
                 continue
@@ -824,13 +863,19 @@ def build_gates(args, results: dict, determinism, probe, out_dir: Path,
             gates.append(_gate(                          # ppl floats land on the exact
                 name, "pass" if delta <= PPL_GATE else "fail", delta, PPL_GATE,
                 f"full {full[ds]['ppl']:.4f} - {ref} {ref_ppl:.4f} ({src})"))
-    if args.train_log is not None:
-        gates.extend(train_log_gates(args.train_log, manifest["n"]))
-    else:
-        h_lim = round(H_FRACTION * math.log2(manifest["n"]), 4)
-        gates.append(_gate("h_mean", "skipped", None, h_lim, "--train-log not given"))
+    if args.train_log is None:
+        gates.append(_gate("h_mean", "skipped", None, H_FRACTION, "--train-log not given"))
         gates.append(_gate("max_share", "skipped", None, MAX_SHARE_GATE,
                            "--train-log not given"))
+    elif not Path(args.train_log).exists():
+        # A named-but-absent artifact is a failing gate, never a traceback:
+        # `make eval-t3` before/without `make train` must still produce a
+        # summary and exit 1 (same policy as every other absent input).
+        for name, thr in (("h_mean", H_FRACTION), ("max_share", MAX_SHARE_GATE)):
+            gates.append(_gate(name, "fail", None, thr,
+                               f"train log not found: {args.train_log}"))
+    else:
+        gates.extend(train_log_gates(args.train_log))
     if probe is not None:
         gates.append(stance_cos_gate(probe["cosine"]))
     else:
@@ -908,7 +953,7 @@ def _eval_phases(args, configs, model, per_layer, manifest, streams, out_dir: Pa
     blocks = None
     if "baseline" in configs:
         results["baseline"] = measure_config(model, streams, args, "baseline")
-        _record(out_dir, "baseline", args, results["baseline"])
+        _record(out_dir, "baseline", args, results["baseline"], trunk_linear=quant_kind)
     torch.cuda.empty_cache()
 
     if "dense" in configs or "full" in configs:
@@ -921,7 +966,7 @@ def _eval_phases(args, configs, model, per_layer, manifest, streams, out_dir: Pa
             results["dense"] = measure_config(model, streams, args, "dense")
         finally:
             set_dense_only(model, False)
-        _record(out_dir, "dense", args, results["dense"])
+        _record(out_dir, "dense", args, results["dense"], trunk_linear=quant_kind)
         torch.cuda.empty_cache()
 
     if "full" in configs:
@@ -943,7 +988,8 @@ def _eval_phases(args, configs, model, per_layer, manifest, streams, out_dir: Pa
                           f"{d['nll_second']!r}", flush=True)
         results["full"] = first
         _record(out_dir, "full", args, first, determinism=determinism,
-                adapters=str(adapters_path), adapters_step=ameta.get("step"))
+                adapters=str(adapters_path), adapters_step=ameta.get("step"),
+                trunk_linear=quant_kind)
         if args.probe_windows:
             wt_starts = window_starts(streams["wikitext2"], args.seq, "wikitext2 probe")
             probe = run_probe(model, blocks, streams["wikitext2"], wt_starts,
@@ -952,7 +998,7 @@ def _eval_phases(args, configs, model, per_layer, manifest, streams, out_dir: Pa
             plots.append(write_rel_mem_plot(out_dir, probe))
             print("[probe] heatmaps: " + ", ".join(p.name for p in plots), flush=True)
 
-    gates = build_gates(args, results, determinism, probe, out_dir, manifest)
+    gates = build_gates(args, results, determinism, probe, out_dir, manifest, quant_kind)
     return write_summary(out_dir, args, configs, results, determinism, probe, gates,
                          manifest, quant_kind, adapters_path)
 
