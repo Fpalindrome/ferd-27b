@@ -51,7 +51,7 @@ train500:
 	@echo DONE train500 -> runs/train/train500.log  && make stats
 
 stats:
-	$(PY) -c "import json;L=[json.loads(l) for l in open('runs/train/log.jsonl')];print('steps',len(L),'| peak_MiB',max(x['peak_MiB'] for x in L),'| loss',round(L[0]['loss'],4),'->',round(L[-1]['loss'],4))"
+	$(PY) -c "import json;L=[json.loads(l) for l in open('runs/train/log.jsonl')];S=[x for x in L if 'peak_MiB' in x];print('steps',len(S),'| skipped',len(L)-len(S),'| peak_MiB',max((x['peak_MiB'] for x in S),default=None),'| loss',(round(S[0]['loss'],4) if S else None),'->',(round(S[-1]['loss'],4) if S else None))"
 
 smoke-stats:
 	@tail -n 12 runs/train/smoke.log
