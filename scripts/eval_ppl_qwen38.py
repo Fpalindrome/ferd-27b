@@ -748,7 +748,8 @@ def read_ref_ppl(out_dir: Path, ref: str, seq: int, dataset: str,
     try:
         blob = json.loads(path.read_text(encoding="utf-8"))
         ppl = blob["datasets"][dataset]["ppl"]
-    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError,
+            OSError, UnicodeDecodeError):
         print(f"[gate] WARNING: {path} unreadable or malformed; treating {ref} "
               "reference as absent", flush=True)
         return None
@@ -834,7 +835,7 @@ def stance_cos_gate(cosine: dict) -> dict:
 
 
 def build_gates(args, results: dict, determinism, probe, out_dir: Path,
-                manifest: dict, quant_kind: str) -> list:
+                quant_kind: str) -> list:
     gates = []
     if determinism is not None:
         gates.append(_gate(
@@ -875,7 +876,12 @@ def build_gates(args, results: dict, determinism, probe, out_dir: Path,
             gates.append(_gate(name, "fail", None, thr,
                                f"train log not found: {args.train_log}"))
     else:
-        gates.extend(train_log_gates(args.train_log))
+        try:
+            gates.extend(train_log_gates(args.train_log))
+        except (OSError, UnicodeDecodeError) as exc:
+            for name, thr in (("h_mean", H_FRACTION), ("max_share", MAX_SHARE_GATE)):
+                gates.append(_gate(name, "fail", None, thr,
+                                   f"train log unreadable: {args.train_log}: {exc}"))
     if probe is not None:
         gates.append(stance_cos_gate(probe["cosine"]))
     else:
@@ -998,7 +1004,7 @@ def _eval_phases(args, configs, model, per_layer, manifest, streams, out_dir: Pa
             plots.append(write_rel_mem_plot(out_dir, probe))
             print("[probe] heatmaps: " + ", ".join(p.name for p in plots), flush=True)
 
-    gates = build_gates(args, results, determinism, probe, out_dir, manifest, quant_kind)
+    gates = build_gates(args, results, determinism, probe, out_dir, quant_kind)
     return write_summary(out_dir, args, configs, results, determinism, probe, gates,
                          manifest, quant_kind, adapters_path)
 
