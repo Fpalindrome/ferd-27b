@@ -29,9 +29,10 @@ Diagnostics are guards, not decoration:
 
 * **win-count guard** — every forward adds exactly ``B·T·top_k`` wins across the
   block set (``top_k`` hard picks per token).  The accumulated
-  ``diag_win_counts`` delta must match the sum of ``last_mask·B·T`` over the
-  step's forwards, i.e. counted **once per optimizer step** despite the
-  checkpoint replay.  Any drift here means the §5.3 clock rule is broken, and
+  ``diag_win_counts`` delta must match the sum of the ``last_mask_wins`` the
+  step's forwards published — both sides exact integer counts, so the guard
+  proves the wins were counted **once per optimizer step** despite the checkpoint
+  replay.  Any drift here means the §5.3 clock rule is broken, and
   every downstream specialization number would be silently wrong.
 * **recompute guard** — ``in_recompute()`` must be False outside backward, and
   the instrumented ``context_fn`` must have fired, else the guard above proves
@@ -814,7 +815,6 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                     cursor = 0
                 ids, labels = slice_batch(data, stream[cursor], args.seq, device)
                 cursor += 1
-                t_fwd = ids.shape[1]
                 out = model(input_ids=ids, labels=labels)
                 loss = out.loss / n_micro
                 loss_value = float(out.loss.detach())
@@ -823,12 +823,19 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                 # otherwise allocate its own while this one is still referenced.
                 del out, loss, ids, labels
                 step_loss += loss_value
-                # Every forward of every block: last_mask is the [N] mean of that
-                # forward's hard mask over (batch, time) and batch is 1, so the
-                # forward contributes Σ last_mask · T wins.  T is the *forward's*
-                # length, seq-1, because the last token of a window is a label only
-                # and never reaches the block.
-                exp_wins += sum(float(b.last_mask.sum()) for _, b in blocks) * t_fwd
+                # Both sides of the guard are now exact integer counts.  Each
+                # forward writes the per-expert winner count of *that* forward —
+                # `last_mask_wins`, `mask.sum(dim=(0, 1))`, a whole-valued fp32
+                # tensor (batch is 1, so no reduction lands near 2**24) — into a
+                # non-persistent buffer, and the same tensor is what aged
+                # `diag_win_counts`.  The guard therefore compares integers with
+                # integers instead of reconstructing the count from the rounded
+                # mean (`last_mask`, kept as the [N] rate diagnostic it always
+                # was).  `1e-3` is now a pure sanity margin, not a correction for
+                # fp32 reduction error: the old `last_mask.sum() * T` side drifted
+                # ≈ -2.4e-6 per block-forward, which at accum 16 was ~6e-4 of the
+                # tolerance, biased, seed- and platform-dependent.
+                exp_wins += sum(float(b.last_mask_wins.sum()) for _, b in blocks)
 
             # ---- guards (spec §5.3 clock rule, routing liveness) ------------
             got_wins = sum(float(b.diag_win_counts.sum()) for _, b in blocks) - before

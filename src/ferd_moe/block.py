@@ -91,9 +91,11 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
     ``struct_e`` are persistent buffers, written only in training mode and only
     outside a recompute (§5.3 clock rule), so a ``state_dict`` round-trip
     preserves them.
-    ``last_mask`` and the prior snapshot are non-persistent: the former is a
-    diagnostic written on *every* forward (deviation 7), the latter exists so the
-    selection prior is the state as of the *start* of the step, which keeps an
+    ``last_mask``, ``last_mask_wins`` and the prior snapshot are non-persistent:
+    the first two are diagnostics written on *every* forward (deviation 7) — the
+    per-expert win *rate* and that same forward's exact integer winner count,
+    which is what the train loop's win-count guard consumes — the last exists so
+    the selection prior is the state as of the *start* of the step, which keeps an
     activation-checkpointed replay of this forward bitwise reproducible.
     """
 
@@ -167,10 +169,21 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         self.register_buffer("struct_e", torch.zeros(N, d_e))
         self.register_buffer("ema_win", torch.zeros(N))
         self.register_buffer("rel_mem", torch.zeros(N, N))
+        # Cumulative integer win counts.  fp32, but only ever holds whole
+        # numbers, so it is exact up to 2**24 = 16,777,216 wins per expert.  The
+        # worst planned case is one expert taking every win of the train500 run
+        # (500 steps x 16 micro-batches x 1023 tokens x top_k 2 = 16.37e6), which
+        # fits; the budget is ~512 such steps, and balanced routing divides it by
+        # N.  Hence the train loop's win-count guard compares exact integers.
         self.register_buffer("diag_win_counts", torch.zeros(N))
         # Hard mask of the last forward, written on *every* forward including
         # eval (deviation 7): diagnostics-only, not autopoietic state.
         self.register_buffer("last_mask", torch.zeros(N), persistent=False)
+        # The same forward's wins as exact integers ([N], sum over batch/time),
+        # the unrounded counterpart of ``last_mask``.  Non-persistent for the
+        # same reason, and written by the same write site: a checkpointed replay
+        # overwrites both with bit-identical values, never a stale one (dev 7).
+        self.register_buffer("last_mask_wins", torch.zeros(N), persistent=False)
         # Prior snapshot at the start of the current step (see `forward`): not
         # state, so non-persistent — it exists only to make a checkpointed
         # replay of this forward bitwise-reproducible.
@@ -248,7 +261,8 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         never trips and autopoietic state is silently double-written.
 
         ``set_dense_only(True)`` returns ``trunk(x)`` directly, which also skips
-        the ``last_mask`` diagnostic write: ``last_mask`` keeps its previous value.
+        the ``last_mask`` / ``last_mask_wins`` diagnostic writes: both keep their
+        previous value.
         """
         if self._dense_only:
             return self.trunk(x)
@@ -319,10 +333,16 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
             )
             out[sel] = out[sel] + w_flat[sel, i, None] * (y_i - dense_ref[sel])
 
+        # Wins of *this* forward as exact integers ([N], summed over batch and
+        # time; batch is 1 in the train loop).  Computed once and consumed twice:
+        # the rounded ``last_mask`` diagnostic and the autopoietic update below,
+        # so the count the train loop's guard sees is exactly the count that aged
+        # the state.  A checkpointed replay recomputes both bit-identically.
+        wins = mask.detach().sum(dim=(0, 1))
         self.last_mask = mask.detach().mean(dim=(0, 1))                # dev 7: every forward
+        self.last_mask_wins = wins                                     # the exact counterpart
         if self.training and not in_recompute():                       # §5.3 clock rule
             with torch.no_grad():
-                wins = mask.sum(dim=(0, 1))
                 self.ema_win.mul_(self.beta).add_((1 - self.beta) * wins / T)
                 A_rownorm = A.detach() / A.detach().sum(-1, keepdim=True).clamp_min(1e-6)
                 self.rel_mem.mul_(self.lambda_R).add_(
