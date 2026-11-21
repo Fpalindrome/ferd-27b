@@ -59,9 +59,15 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
 
    ```powershell
    mkdir runs\eval -Force | Out-Null
-   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs baseline,dense --seq 2048 > runs\eval\eval_basedense.log 2>&1
-   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs full --seq 2048 > runs\eval\eval_full_smoke.log 2>&1
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B `
+     --configs baseline,dense --seq 2048 > runs\eval\eval_basedense.log 2>&1
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B `
+     --configs full --seq 2048 > runs\eval\eval_full_smoke.log 2>&1
    ```
+
+   Paste safety: keep every `> target.log` on one physical line (a hard
+   newline right after `>` is a parse error that aborts the whole paste);
+   long argument lists continue with a backtick **before** the redirect.
 
    `--checkpoint` is mandatory for the eval script (defaults to
    `runs/checkpoint/qwen38_fp4`/`QWEN38_CHECKPOINT`, which do not exist here);
@@ -94,7 +100,9 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
 4. `eval-t3` — full matrix + specialization gates.
 
    ```powershell
-   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs\eval\eval_t3.log 2>&1
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B `
+     --configs baseline,dense,full --seq 2048 `
+     --train-log runs/train/log.jsonl > runs\eval\eval_t3.log 2>&1
    echo "exit: $LASTEXITCODE"
    ```
 
