@@ -9,11 +9,11 @@ The session's own inference engine (`strata.exe`) holds ~22.3 GiB of the single 
 the NF4 Qwen3.8-27B trunk needs ~16.2 GiB + activations. Smoke and session cannot share
 the GPU. Ruling R10 (user): user runs the GPU sequence manually; SDD session resumes after.
 
-## State snapshot (branch `feat/second-order-moe`, as of commit `ab4fb01`)
+## State snapshot (branch `feat/second-order-moe`, as of commit `933bdba`)
 
 All code tasks complete, reviewed, and the whole branch passed the final review
 (APPROVE, `34175df..ab4fb01`, ruling R11 fix round included). Suite:
-`python -m pytest -q` → **77 passed** (CPU ~2 s). Init artifacts on disk:
+`python -m pytest -q` → **82 passed** (CPU ~4 s). Init artifacts on disk:
 `runs/init/init_N8_r16.safetensors` (528 MiB, verified) + manifest + report.
 What remains is exactly this runbook's GPU sequence, then the ledger R3
 500-step decision.
@@ -47,7 +47,9 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
    Get-Content runs\train\smoke.log -Tail 12
    ```
 
-   Success: exit 0, stdout guards PASS, `runs/train/log.jsonl` has 5 lines,
+   Success: exit 0, stdout guards PASS, `runs/train/log.jsonl` has 5 step
+   lines (interrupted attempts append — duplicates from an aborted run are
+   expected, the train50 archive step removes them),
    `runs/train/adapters.pt` exists, the stats line shows `peak_MiB < 22500`
    and finite losses. The script auto-retries once at `--seq 512` on OOM
    (legitimate fallback — just note which seq in the resume report). The
@@ -57,30 +59,43 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
 
    ```powershell
    mkdir runs\eval -Force | Out-Null
-   python -u scripts\eval_ppl_qwen38.py --configs baseline,dense --seq 2048 > runs\eval\eval_basedense.log 2>&1
-   python -u scripts\eval_ppl_qwen38.py --configs full --seq 2048 > runs\eval\eval_full_smoke.log 2>&1
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs baseline,dense --seq 2048 > runs\eval\eval_basedense.log 2>&1
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs full --seq 2048 > runs\eval\eval_full_smoke.log 2>&1
    ```
+
+   `--checkpoint` is mandatory for the eval script (defaults to
+   `runs/checkpoint/qwen38_fp4`/`QWEN38_CHECKPOINT`, which do not exist here);
+   without it you get exit 2 `[eval] no checkpoint: ...`. Same hub id the
+   train script loads.
 
    Expect: baseline PPL recorded, `DETERMINISM PASS` in the eval log,
    `runs/eval/util_layer*.png` + `rel_mem.png`. The second command's nonzero
    exit is **expected** at 5 steps — specialization gates are legitimately
    red; do not treat as failure.
 
-3. `train50` — T3 acceptance training (50 steps, ~1–2 h; overwrites
-   `log.jsonl`/`adapters.pt`).
+3. `train50` — T3 acceptance training (50 steps, ≈50–90 min at the smoke’s
+   ~150 tok/s; **fresh** `runs/train` — `log.jsonl` is append-mode, so
+   interrupted or earlier runs must be archived first or the gates read a
+   polluted window; `adapters.pt` is overwritten regardless).
 
    ```powershell
+   Remove-Item runs\train-smoke -Recurse -Force -EA SilentlyContinue
+   Move-Item runs\train runs\train-smoke
+   mkdir runs\train -Force | Out-Null
    python -u scripts\train_qwen38_3090.py --steps 50 > runs\train\train50.log 2>&1
    python -c "import json;L=[json.loads(l) for l in open('runs/train/log.jsonl')];S=[x for x in L if 'peak_MiB' in x];print('steps',len(S),'| skipped',len(L)-len(S),'| peak_MiB',max((x['peak_MiB'] for x in S),default=None),'| loss',(round(S[0]['loss'],4) if S else None),'->',(round(S[-1]['loss'],4) if S else None))"
    ```
 
-   Stats must show 50 steps, finite losses, peak < 22500 MiB.
+   Stats must show **exactly 50** steps (more = `Move-Item` didn't run and
+   smoke lines polluted the log — archive and re-run), finite losses, peak
+   < 22500 MiB (smoke measured 22689 allocated / 23432 reserved — within the
+   24576 MiB card, accepted; the margin note is informational).
 
 4. `eval-t3` — full matrix + specialization gates.
 
    ```powershell
-   python -u scripts\eval_ppl_qwen38.py --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs\eval\eval_t3.log 2>&1
-   "exit: $LASTEXITCODE"
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs\eval\eval_t3.log 2>&1
+   echo "exit: $LASTEXITCODE"
    ```
 
    Exit 0 = all gates pass; per-gate verdicts in `runs/eval/summary.json`.
@@ -88,9 +103,11 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
    log tail for the `[oom]` line).
 
 5. `train500` — **DO NOT run** until the controller reviews the 50-step gates
-   and the user approves (ledger ruling R3; ~10× train50 wall time):
+   and the user approves (ledger ruling R3; wall time ≈ smoke rate × 500):
+   same archive-then-train pattern as step 3 (`Move-Item runs\train runs\train50`
+   first, fresh `runs\train`), then
    `python -u scripts\train_qwen38_3090.py --steps 500 > runs\train\train500.log 2>&1`
-   then the stats line from step 3.
+   and the stats line from step 3 (expect exactly 500 steps).
 
 On any hard failure: keep the log file, continue only to the next independent step if
 safe (e.g., smoke OOM does not block resume). Nothing here needs pasting into chat —
