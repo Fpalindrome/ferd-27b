@@ -18,8 +18,10 @@ so the replay during backward cannot double-count a step's expert wins (§5.3
 clock rule), the allocator runs with ``expandable_segments:True``, and the
 optimizer is ``bitsandbytes.optim.AdamW8bit`` with two groups (LoRA factors at
 ``--lr-adapter``, observer/structure tensors at ``--lr-observer``) sharing one
-cosine ``LambdaLR`` with a warmup fraction.  batch 1, grad-accum 16, seq 1024;
-an OOM at seq 1024 re-execs the script once at ``--seq-fallback``.
+cosine ``LambdaLR`` with a warmup fraction.  Batch is fixed at 1 (there is no ``--bsz``:
+one sequence per micro-batch is the only shape the 24 GiB budget and the win-count guard
+below are written for), grad-accum 16, seq 1024; an OOM at seq 1024 re-execs the script
+once at ``--seq-fallback``.
 
 Diagnostics are guards, not decoration:
 
@@ -187,7 +189,6 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="context length to retry once with if seq 1024 OOMs "
                          "(0 disables the retry)")
     ap.add_argument("--accum", type=int, default=16, help="gradient accumulation micro-batches")
-    ap.add_argument("--bsz", type=int, default=1, help="sequences per micro-batch")
     ap.add_argument("--lr-adapter", dest="lr_adapter", type=float, default=1e-4,
                     help="LR for the LoRA factors")
     ap.add_argument("--lr-observer", dest="lr_observer", type=float, default=5e-4,
@@ -218,17 +219,36 @@ def parse_args(argv=None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
+def _tokenizer_identity(tokenizer) -> str:
+    """Cache identity for a tokenizer: ``name_or_path`` plus vocabulary size.
+
+    Token ids are only meaningful for the tokenizer that produced them.  Without this
+    key, pointing ``--checkpoint`` at a second model would silently retrain on token ids
+    from the first one's vocabulary — wrong data, no error.
+    """
+    name = getattr(tokenizer, "name_or_path", None) or type(tokenizer).__name__
+    vocab = getattr(tokenizer, "vocab_size", None)
+    if vocab is None:
+        vocab = len(tokenizer)
+    return f"{name}|vocab={int(vocab)}"
+
+
 def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
     """Tokenized WikiText-2 train as one ``[1, n]`` int64 tensor.
 
-    Cached as a single ``.pt`` so re-runs never touch the network.  The cache is
-    the packed token stream (documents joined with a blank line, then
+    Cached as a single ``.pt`` so re-runs never touch the network.  A hit is validated
+    against this run: shape/``n_tokens``, enough tokens for the eval windows, and the
+    ``checkpoint`` + :func:`_tokenizer_identity` provenance recorded at build time — a
+    cache built by another tokenizer is reported and rebuilt, never served.  The payload
+    is the packed token stream (documents joined with a blank line, then
     concatenated), so one cache serves any ``--seq``: windows are cut at
     runtime by :func:`window_batches`, which is what makes ``--seq-fallback``
     cheap.  The last ``--eval-windows`` non-overlapping windows are held out and
     never trained on.
     """
     cache = Path(args.data_cache)
+    token_id = _tokenizer_identity(tokenizer)
+    want = {"checkpoint": str(args.checkpoint), "tokenizer_id": token_id}
     if cache.exists():
         blob = torch.load(cache, map_location="cpu", weights_only=True)
         ids = blob["input_ids"]
@@ -238,8 +258,14 @@ def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
         if int(ids.numel()) < (args.eval_windows + 1) * args.seq:
             raise ValueError(f"data cache {cache} has {ids.numel():,} tokens, too few for "
                              f"{args.eval_windows} eval windows of {args.seq}; rebuild it")
-        print(f"[data] cache hit {cache}: {ids.numel():,} tokens", flush=True)
-        return ids
+        stale = [f"{key}: cache built for {str(blob.get(key, '<missing>'))!r}, "
+                 f"this run wants {want[key]!r}" for key in sorted(want)
+                 if str(blob.get(key, "")) != want[key]]
+        if stale:
+            print("[data] cache stale, rebuilding: " + "; ".join(stale), flush=True)
+        else:
+            print(f"[data] cache hit {cache}: {ids.numel():,} tokens, {token_id}", flush=True)
+            return ids
 
     print(f"[data] building {cache} from {args.dataset}:{args.dataset_config} (network)",
           flush=True)
@@ -252,9 +278,10 @@ def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
                          f"{args.eval_windows} eval windows of {args.seq}")
     tmp = cache.with_name(cache.name + ".tmp")
     torch.save({"input_ids": input_ids, "n_tokens": int(input_ids.numel()),
-                "dataset": f"{args.dataset}:{args.dataset_config}"}, tmp)
+                "dataset": f"{args.dataset}:{args.dataset_config}",
+                "checkpoint": want["checkpoint"], "tokenizer_id": token_id}, tmp)
     tmp.replace(cache)
-    print(f"[data] wrote {cache}: {input_ids.numel():,} tokens", flush=True)
+    print(f"[data] wrote {cache}: {input_ids.numel():,} tokens, {token_id}", flush=True)
     return input_ids
 
 
@@ -277,6 +304,11 @@ def window_batches(data: torch.Tensor, seq: int, eval_windows: int, seed: int):
 
 
 def slice_batch(data: torch.Tensor, start: int, seq: int, device):
+    """One ``[1, seq-1]`` window as (input_ids, labels), labels shifted by one.
+
+    Batch size is deliberately hard-wired to 1 — every caller (training micro-batch,
+    held-out PPL windows) and the win-count guard assume it.
+    """
     window = data[0, start:start + seq].to(device)
     return window[:-1].unsqueeze(0), window[1:].unsqueeze(0)
 
@@ -334,7 +366,6 @@ def save_adapters(path: Path, blocks, step: int, args: argparse.Namespace,
         "warmup": args.warmup,
         "steps": args.steps,
         "seq": args.seq,
-        "bsz": args.bsz,
         "accum": args.accum,
         "torch": torch.__version__,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -718,7 +749,7 @@ def main(argv=None) -> int:
         "bitsandbytes": BITSANDBYTES_VERSION,
         "seed": args.seed, "steps": args.steps, "start_step": start_step,
         "lr_adapter": args.lr_adapter, "lr_observer": args.lr_observer,
-        "warmup_steps": warmup_steps, "bsz": args.bsz, "accum": args.accum, "seq": args.seq,
+        "warmup_steps": warmup_steps, "accum": args.accum, "seq": args.seq,
         "layers": stats["target_layers"], "n_experts": manifest["n"], "top_k": top_k,
         "rank": manifest["rank"], "block_kwargs": stats["block_kwargs"],
         "trainable_params": sum(p.numel() for p in train),
@@ -752,7 +783,9 @@ def main(argv=None) -> int:
 def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, scheduler,
                 data, train_starts, eval_starts, device, start_step, top_k, manifest, stats) -> int:
     n_micro = args.accum
-    tokens_per_step = args.bsz * (args.seq - 1) * args.accum
+    # Batch is fixed at 1 (slice_batch emits a single sequence): the 24 GiB budget and
+    # the win-count guard below are both written against that shape.
+    tokens_per_step = (args.seq - 1) * args.accum
     stream = list(train_starts)
     cursor = 0
     dense_metrics: dict = {}
@@ -783,10 +816,11 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                 del out, loss, ids, labels
                 step_loss += loss_value
                 # Every forward of every block: last_mask is the [N] mean of that
-                # forward's hard mask over (batch, time), so wins = Σ last_mask·B·T.
-                # T is the *forward's* length, seq-1, because the last token of a
-                # window is a label only and never reaches the block.
-                exp_wins += sum(float(b.last_mask.sum()) for _, b in blocks) * args.bsz * t_fwd
+                # forward's hard mask over (batch, time) and batch is 1, so the
+                # forward contributes Σ last_mask · T wins.  T is the *forward's*
+                # length, seq-1, because the last token of a window is a label only
+                # and never reaches the block.
+                exp_wins += sum(float(b.last_mask.sum()) for _, b in blocks) * t_fwd
 
             # ---- guards (spec §5.3 clock rule, routing liveness) ------------
             got_wins = sum(float(b.diag_win_counts.sum()) for _, b in blocks) - before
@@ -806,6 +840,11 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                                      "context_fn is not wired, so the win-count guard above "
                                      "proves nothing about replays")
 
+            # Deviation from the brief's "per accum window" gate: the clip to --max-grad-norm
+            # (default 1.0) and the isfinite check run once per optimizer step on the accumulated
+            # gradients -- one host sync per step instead of one per micro-batch, at the cost of a
+            # non-finite micro-gradient skipping the whole step's update rather than being caught
+            # mid-accumulation.
             grad_norm = float(torch.nn.utils.clip_grad_norm_(train, args.max_grad_norm))
             finite_grad = math.isfinite(grad_norm) and math.isfinite(step_loss)
             if not finite_grad:
