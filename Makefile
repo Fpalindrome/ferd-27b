@@ -1,9 +1,9 @@
 # GPU run targets — second-order MoE upcycling plan (single RTX 3090).
 # PREREQ: free the GPU first (quit/unload the Strata engine model), then
-#   `make free-check` must show >= ~22000 MiB free. Never run two targets at once.
+#   free-check (nvidia-smi block in the runbook) must show >= ~22000 MiB free. Never run two targets at once.
 # Logs land in runs/ (gitignored) — KEEP them, they are the resume evidence.
-# If GNU make is unavailable, every recipe below is a plain shell line; run it
-# directly from the repo root (Git Bash). Full protocol: docs/superpowers/plans/2026-11-21-gpu-runbook.md
+# If GNU make is unavailable (it is not on PATH here), run the PowerShell blocks in
+# docs/superpowers/plans/2026-11-21-gpu-runbook.md — identical recipes, 1:1 by step.
 
 PY    := python
 TRAIN := scripts/train_qwen38_3090.py
