@@ -41,7 +41,7 @@ train50:
 eval-t3:
 	mkdir -p runs/eval
 	$(PY) -u $(EVAL) --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs/eval/eval_t3.log 2>&1
-	@echo DONE eval-t3 -> runs/eval/eval_t3.log + runs/eval/summary.json  (echo %%? see summary.json pass/fail)
+	@echo DONE eval-t3 -> runs/eval/eval_t3.log + runs/eval/summary.json  \(pass/fail verdicts are in summary.json\)
 
 # 5) NOT YET AUTHORIZED (ledger R3): only after controller review of the
 #    50-step gates. ~10x train50 wall time.
