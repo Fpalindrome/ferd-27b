@@ -170,11 +170,12 @@ class SecondOrderUpcycledMoeBlock(torch.nn.Module):
         self.register_buffer("ema_win", torch.zeros(N))
         self.register_buffer("rel_mem", torch.zeros(N, N))
         # Cumulative integer win counts.  fp32, but only ever holds whole
-        # numbers, so it is exact up to 2**24 = 16,777,216 wins per expert.  The
-        # worst planned case is one expert taking every win of the train500 run
-        # (500 steps x 16 micro-batches x 1023 tokens x top_k 2 = 16.37e6), which
-        # fits; the budget is ~512 such steps, and balanced routing divides it by
-        # N.  Hence the train loop's win-count guard compares exact integers.
+        # numbers, so each element is exact up to 2**24 = 16,777,216.  A single
+        # expert can win at most once per token, so its train500 worst case is
+        # 500 x 16 x 1023 = 8.18M; the binding quantity is the train loop's
+        # guard summing all experts (16.37M at the end of train500), which fits
+        # 2**24 with a ~512-step budget at seq 1024.  Hence that guard compares
+        # exact integers.
         self.register_buffer("diag_win_counts", torch.zeros(N))
         # Hard mask of the last forward, written on *every* forward including
         # eval (deviation 7): diagnostics-only, not autopoietic state.
