@@ -356,8 +356,8 @@ def window_starts(data: torch.Tensor, seq: int, name: str) -> list[int]:
 # Passes: reset, seed, sharded fp64 PPL
 # ---------------------------------------------------------------------------
 def slice_window(data: torch.Tensor, start: int, seq: int):
-    window = data[0, start:start + seq]
-    return window[:-1].unsqueeze(0), window[1:].unsqueeze(0)
+    window = data[0, start:start + seq].unsqueeze(0)
+    return window, window
 
 
 def prepare_pass(model, seed: int) -> None:
