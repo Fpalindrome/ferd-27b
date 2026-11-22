@@ -186,6 +186,16 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="WikiText-2 repo id ('wikitext' alone is not loadable with "
                          "datasets>=5, which needs namespace/name)")
     ap.add_argument("--dataset-config", default="wikitext-2-raw-v1")
+    ap.add_argument("--c4-mix-tokens", type=int, default=2_500_000,
+                    help="tokens streamed from allenai/c4 en TRAIN interleaved 50/50 with "
+                         "the WikiText-2 train docs (0 = wiki only).  The validation split "
+                         "is never read: it is the held-out eval corpus.  When at default, "
+                         "the data cache becomes runs/data/wikitext2_c4_train_1024.pt.")
+    ap.add_argument("--observer-ortho", type=float, default=0.01,
+                    help="weight of an observer-only pairwise-cosine^2 penalty added to "
+                         "the loss; keeps the observer projections (and hence the derived "
+                         "stance directions) distinct across deep layers.  NOT a router "
+                         "load-balancing loss: 0 disables.")
     ap.add_argument("--steps", type=int, default=500)
     ap.add_argument("--seq", type=int, default=1024, help="context length")
     ap.add_argument("--seq-fallback", dest="seq_fallback", type=int, default=512,
@@ -236,9 +246,41 @@ def _tokenizer_identity(tokenizer) -> str:
     return f"{name}|vocab={int(vocab)}"
 
 
-def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
-    """Tokenized WikiText-2 train as one ``[1, n]`` int64 tensor.
+def _stream_c4_train(tokenizer, max_tokens: int) -> list:
+    """C4 en TRAIN documents until ``max_tokens`` tokens, streamed (never downloaded whole).
 
+    ``train`` split only, and that is a leak-safety invariant, not a preference: the
+    eval gate scores on the C4 *validation* split (``runs/data/c4_en_val_65536.pt``),
+    so validation text entering training would report a trained-on split as held-out.
+    Per-document token counts drive the stop condition; ~2.5M tokens is one pass of
+    the streaming iterator (tens of minutes at hub speed) paid once per cache build.
+    """
+    ds = load_dataset("allenai/c4", "en", split="train", streaming=True)
+    docs, total, next_report = [], 0, 250_000
+    for ex in ds:
+        text = ex["text"] or ""
+        if not text.strip():
+            continue
+        docs.append(text)
+        total += len(tokenizer(text)["input_ids"])
+        if total >= next_report:
+            print(f"[data] c4 train mix: {total:,}/{max_tokens:,} tokens", flush=True)
+            next_report += 250_000
+        if total >= max_tokens:
+            break
+    print(f"[data] c4 train mix done: {len(docs):,} docs, {total:,} tokens", flush=True)
+    return docs
+
+
+def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
+    """Tokenized WikiText-2 (optionally 50/50-mixed with C4 en train) as one
+    ``[1, n]`` int64 tensor.
+
+    With ``--c4-mix-tokens > 0`` the corpus is WikiText-2 train docs interleaved
+    50/50 with streamed C4 en TRAIN docs (see :func:`_stream_c4_train`); at the
+    default ``--data-cache`` the result lands in ``wikitext2_c4_train_1024.pt`` so
+    the pure-WikiText-2 cache stays valid, and ``c4_mix_tokens`` joins the cache
+    identity so a size change rebuilds instead of silently serving stale mixing.
     Cached as a single ``.pt`` so re-runs never touch the network.  A hit is validated
     against this run: shape/``n_tokens``, enough tokens for the eval windows, and the
     ``checkpoint`` + :func:`_tokenizer_identity` provenance recorded at build time — a
@@ -249,9 +291,18 @@ def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
     cheap.  The last ``--eval-windows`` non-overlapping windows are held out and
     never trained on.
     """
-    cache = Path(args.data_cache)
+    mixed = int(args.c4_mix_tokens) > 0
+    # A mixed corpus is a different dataset: at the default --data-cache the name
+    # gains _c4 so the pure WikiText-2 cache stays valid (and vice versa).  An
+    # explicit --data-cache is honoured verbatim; the c4_mix_tokens identity key
+    # below then catches pure-vs-mixed (or mix-size) mismatches on it.
+    cache = (DEFAULT_DATA_CACHE.with_name("wikitext2_c4_train_1024.pt")
+             if mixed and str(args.data_cache) == str(DEFAULT_DATA_CACHE)
+             else Path(args.data_cache))
     token_id = _tokenizer_identity(tokenizer)
     want = {"checkpoint": str(args.checkpoint), "tokenizer_id": token_id}
+    if mixed:
+        want["c4_mix_tokens"] = str(args.c4_mix_tokens)
     if cache.exists():
         blob = torch.load(cache, map_location="cpu", weights_only=True)
         ids = blob["input_ids"]
@@ -270,18 +321,31 @@ def build_or_load_data(args: argparse.Namespace, tokenizer) -> torch.Tensor:
             print(f"[data] cache hit {cache}: {ids.numel():,} tokens, {token_id}", flush=True)
             return ids
 
-    print(f"[data] building {cache} from {args.dataset}:{args.dataset_config} (network)",
-          flush=True)
+    print(f"[data] building {cache} from {args.dataset}:{args.dataset_config}"
+          + (f" + allenai/c4:en:train ({args.c4_mix_tokens:,} tokens)" if mixed else "")
+          + " (network)", flush=True)
     cache.parent.mkdir(parents=True, exist_ok=True)
     ds = load_dataset(args.dataset, args.dataset_config, split="train")
-    text = "\n\n".join(ex["text"] for ex in ds if ex["text"].strip())
+    wt_docs = [ex["text"] for ex in ds if ex["text"].strip()]
+    if mixed:
+        c4_docs = _stream_c4_train(tokenizer, int(args.c4_mix_tokens))
+        n = min(len(wt_docs), len(c4_docs))
+        docs = [d for pair in zip(wt_docs[:n], c4_docs[:n]) for d in pair]
+        docs.extend(wt_docs[n:])
+        docs.extend(c4_docs[n:])
+    else:
+        docs = wt_docs
+    text = "\n\n".join(docs)
     input_ids = torch.tensor(tokenizer(text)["input_ids"], dtype=torch.long).view(1, -1)
     if input_ids.numel() < (args.eval_windows + 1) * args.seq:
         raise ValueError(f"tokenized corpus is {input_ids.numel():,} tokens, too few for "
                          f"{args.eval_windows} eval windows of {args.seq}")
     tmp = cache.with_name(cache.name + ".tmp")
     torch.save({"input_ids": input_ids, "n_tokens": int(input_ids.numel()),
-                "dataset": f"{args.dataset}:{args.dataset_config}",
+                "dataset": (f"{args.dataset}:{args.dataset_config}"
+                            + (f"+allenai/c4:en:train={int(args.c4_mix_tokens)}"
+                               if mixed else "")),
+                "c4_mix_tokens": int(args.c4_mix_tokens),
                 "checkpoint": want["checkpoint"], "tokenizer_id": token_id}, tmp)
     tmp.replace(cache)
     print(f"[data] wrote {cache}: {input_ids.numel():,} tokens, {token_id}", flush=True)
@@ -307,13 +371,8 @@ def window_batches(data: torch.Tensor, seq: int, eval_windows: int, seed: int):
 
 
 def slice_batch(data: torch.Tensor, start: int, seq: int, device):
-    """One ``[1, seq-1]`` window as (input_ids, labels), labels shifted by one.
-
-    Batch size is deliberately hard-wired to 1 — every caller (training micro-batch,
-    held-out PPL windows) and the win-count guard assume it.
-    """
-    window = data[0, start:start + seq].to(device)
-    return window[:-1].unsqueeze(0), window[1:].unsqueeze(0)
+    window = data[0, start:start + seq].to(device).unsqueeze(0)
+    return window, window
 
 
 # ---------------------------------------------------------------------------
@@ -789,6 +848,30 @@ def main(argv=None) -> int:
     os.execv(argv[0], argv)
 
 
+def _observer_ortho_penalty(blocks) -> torch.Tensor:
+    """Mean over blocks of mean off-diagonal observer Gram^2 — differentiable.
+
+    Same math as :func:`ferd_moe.diagnostics.mean_pairwise_cosine` (L2-normalized
+    rows, off-diagonal mean), but that helper ``detach``es to a float on purpose —
+    it is a diagnostic.  A penalty needs gradients, so this mirror lives here
+    instead of weakening the metric.  It touches only ``block.observers``: an
+    observer-only regularizer keeping the projections (hence derived stances)
+    distinct in deep layers, NOT router load-balancing.  Computed per micro-batch
+    because each ``loss.backward()`` frees its own copy of this small graph.
+    """
+    terms = []
+    for _, block in blocks:
+        st = block.observers.flatten(1)
+        n = st.shape[0]
+        if n < 2:
+            terms.append(st.new_zeros(()))
+            continue
+        unit = st / st.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        gram = unit @ unit.T
+        terms.append(((gram.sum() - gram.diagonal().sum()) / (n * (n - 1))).pow(2))
+    return sum(terms) / len(terms)
+
+
 def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, scheduler,
                 data, train_starts, eval_starts, device, start_step, top_k, manifest, stats) -> int:
     n_micro = args.accum
@@ -817,6 +900,8 @@ def _train_loop(args, run_dir, adapters_path, model, blocks, train, optimizer, s
                 cursor += 1
                 out = model(input_ids=ids, labels=labels)
                 loss = out.loss / n_micro
+                if args.observer_ortho:
+                    loss = loss + args.observer_ortho * _observer_ortho_penalty(blocks) / n_micro
                 loss_value = float(out.loss.detach())
                 loss.backward()
                 # Drop the 0.5 GiB logits tensor now: the next micro-batch would
