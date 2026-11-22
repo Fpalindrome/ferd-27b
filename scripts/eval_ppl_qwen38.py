@@ -75,6 +75,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+# A redirected PowerShell stdout inherits the ANSI console codepage (cp1252),
+# which cannot encode the "Σ" in the PPL/determinism lines and crashed eval-t3
+# *after* a full baseline pass (2026-11-22).  Pin UTF-8: no printable glyph may
+# kill a multi-hour GPU run.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import ferd_moe  # noqa: E402
 from ferd_moe import find_decoder_layers, set_dense_only  # noqa: E402
 from ferd_moe.diagnostics import mean_pairwise_cosine  # noqa: E402
