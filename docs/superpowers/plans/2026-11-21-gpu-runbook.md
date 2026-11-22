@@ -9,14 +9,26 @@ The session's own inference engine (`strata.exe`) holds ~22.3 GiB of the single 
 the NF4 Qwen3.8-27B trunk needs ~16.2 GiB + activations. Smoke and session cannot share
 the GPU. Ruling R10 (user): user runs the GPU sequence manually; SDD session resumes after.
 
-## State snapshot (branch `feat/second-order-moe`, as of commit `933bdba`)
+## State snapshot (branch `feat/second-order-moe`, as of commit `995e7c6`, 2026-11-22)
 
-All code tasks complete, reviewed, and the whole branch passed the final review
-(APPROVE, `34175df..ab4fb01`, ruling R11 fix round included). Suite:
-`python -m pytest -q` → **82 passed** (CPU ~4 s). Init artifacts on disk:
-`runs/init/init_N8_r16.safetensors` (528 MiB, verified) + manifest + report.
-What remains is exactly this runbook's GPU sequence, then the ledger R3
-500-step decision.
+GPU acceptance steps 1–4 **done and green**: smoke PASS; `train50` definitive run
+(git `8d8cc0d`, 10:41→12:59, 50/50 steps, final loss **1.9968**) archived in
+`runs/train-50/`; `eval-t3` PASS — determinism bitwise, PPL **improves** over
+baseline/dense (7.0435→6.5188 wikitext2, 11.6155→11.5709 c4), H 0.89,
+max_share 0.2559, spec-mean stance cosine 0.048 (ledger ruling: 8/8). Evidence
+archived `runs/eval/` (+copy `runs/eval-50/`). Suite: `python -m pytest -q` →
+**82 passed**. What remains: the step-5 training run below (R3 approved by user
+2026-11-22: "I'll run it") + post-run eval, then branch-finish decision.
+
+**New defaults now active for any training run** (commit `d8dc35b`):
+`--c4-mix-tokens 2500000` (WikiText-2 train docs 50/50-interleaved with a
+one-time C4 **train**-split stream — validation split is never read; first run
+pays ~tens of minutes of network streaming before step 0, then cached to
+`runs/data/wikitext2_c4_train_1024.pt`) and `--observer-ortho 0.01`
+(differentiable penalty on observer pairwise cosine — targets the L51
+watch item; watch `cos_mean` in `log.jsonl`). `scripts/eval_ppl_qwen38.py`
+also carries the slice_window double-shift fix (`995e7c6`): all PPL numbers
+from now on are properly aligned.
 
 ## GPU sequence (run in order, one at a time)
 
@@ -110,12 +122,42 @@ nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv
    Exit 3 means OOM-handling already retried at the fallback seq (check the
    log tail for the `[oom]` line).
 
-5. `train500` — **DO NOT run** until the controller reviews the 50-step gates
-   and the user approves (ledger ruling R3; wall time ≈ smoke rate × 500):
-   same archive-then-train pattern as step 3 (`Move-Item runs\train runs\train50`
-   first, fresh `runs\train`), then
-   `python -u scripts\train_qwen38_3090.py --steps 500 > runs\train\train500.log 2>&1`
-   and the stats line from step 3 (expect exactly 500 steps).
+5. `train500` — **approved 2026-11-22 (R3)**; user runs. Measured rate from
+   `train-50`: **2.76 min/step** → 500 steps ≈ **23 h** (+ model load, + the
+   one-time C4 stream before step 0). `runs\train` is already empty (staged
+   15:44). A 50-step control (~2.5 h, identical command with `--steps 50`) is
+   a cheap A/B vs `runs/train-50` before the long burn — user's pick.
+
+   ```powershell
+   Move-Item runs\eval runs\eval-t3 -EA SilentlyContinue
+   mkdir runs\train -Force | Out-Null
+   python -u scripts\train_qwen38_3090.py --steps 500 > runs\train\train500.log 2>&1
+   echo "exit: $LASTEXITCODE"
+   ```
+
+   Expect before step 0: `[data] ...` lines streaming C4 (progress every
+   250k tokens) then `wikitext2_c4_train_1024.pt` written — later runs skip
+   straight to load. Then the stats line from step 3 (expect exactly **500**
+   steps). In-run watch: `cos_mean` should stay near/below the `train-50`
+   final-window level (mean 0.048, worst step 0.106).
+
+6. Post-run eval — same command as step 4 into a fresh dir:
+
+   ```powershell
+   mkdir runs\eval -Force | Out-Null
+   python -u scripts\eval_ppl_qwen38.py --checkpoint Qwen/Qwen3.8-27B `
+     --configs baseline,dense,full --seq 2048 `
+     --train-log runs/train/log.jsonl > runs\eval\eval_full.log 2>&1
+   echo "exit: $LASTEXITCODE"
+   ```
+
+   Gate reading (ledger ruling): the script's `stance_cos` gate uses the
+   **worst probe layer** (stricter than spec). Exit 1 citing only
+   `stance_cos` is *not* automatically a failure — the spec gate is the
+   **mean** (train-log `cos_mean` + probe per-layer mean in
+   `summary.json["probe"]["stance_cosine"]`). The watch value is the
+   former worst layer **L51 = 0.383** (train-50): if the penalty moved it
+   ≤ 0.30, full pass; report the table either way, controller adjudicates.
 
 On any hard failure: keep the log file, continue only to the next independent step if
 safe (e.g., smoke OOM does not block resume). Nothing here needs pasting into chat —
@@ -125,11 +167,9 @@ the session reads logs/artifacts from disk on resume.
 
 Start (or resume) a session in this repo and say: **"continue SDD, read the
 runbook + ledger"**. The controller will read this file + the ledger +
-`runs/**/` logs (`smoke.log`, `log.jsonl`, `eval_basedense.log`,
-`eval_full_smoke.log`, `eval_t3.log`, `summary.json`, PNGs), close the
-smoke/T3 GPU acceptance, review the 50-step gates, and bring the ledger R3
-500-step ask. Then the branch-finish decision (merge/PR/keep) is still open —
-see the session or the ledger.
+`runs/**/` logs (`log.jsonl` under `train-50/` or `train/`, `eval_full.log`,
+`summary.json`, PNGs), adjudicate the post-run gates (incl. the L51 watch
+item), then bring the branch-finish decision (merge/PR/keep).
 
 ## Contract bits for scripts/agents (unchanged)
 
