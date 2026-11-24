@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferd-moe"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "torch>=2.11", "transformers>=5.23", "bitsandbytes>=0.50.2",
+  "accelerate>=1.16", "safetensors>=0.8", "numpy>=2.4", "huggingface_hub",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2", "datasets>=5.2", "matplotlib"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
