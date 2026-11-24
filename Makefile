@@ -8,6 +8,9 @@
 PY    := python
 TRAIN := scripts/train_qwen38_3090.py
 EVAL  := scripts/eval_ppl_qwen38.py
+# eval exits 2 without a checkpoint (runs/checkpoint/qwen38_fp4 does not exist here);
+# override with `make eval-t3 CKPT=/path/or/repo`
+CKPT  ?= Qwen/Qwen3.8-27B
 
 .PHONY: free-check smoke eval-func train50 eval-t3 train500 stats smoke-stats
 
@@ -26,9 +29,9 @@ smoke:
 #    NOTE: needs scripts/eval_ppl_qwen38.py (Task 9) committed.
 eval-func:
 	mkdir -p runs/eval
-	$(PY) -u $(EVAL) --configs baseline,dense --seq 2048 > runs/eval/eval_basedense.log 2>&1
+	$(PY) -u $(EVAL) --checkpoint $(CKPT) --configs baseline,dense --seq 2048 > runs/eval/eval_basedense.log 2>&1
 	@echo DONE baseline+dense -> runs/eval/eval_basedense.log
-	$(PY) -u $(EVAL) --configs full --seq 2048 > runs/eval/eval_full_smoke.log 2>&1 || true
+	$(PY) -u $(EVAL) --checkpoint $(CKPT) --configs full --seq 2048 > runs/eval/eval_full_smoke.log 2>&1 || true
 	@echo DONE full(smoke) -> runs/eval/eval_full_smoke.log  (nonzero exit EXPECTED at 5 steps)
 
 # 3) T3 acceptance training run, 50 steps (~1-2 h). Overwrites log.jsonl/adapters.pt.
@@ -40,7 +43,7 @@ train50:
 # 4) T3 full matrix + specialization gates. Exit 0 == ALL GATES PASS.
 eval-t3:
 	mkdir -p runs/eval
-	$(PY) -u $(EVAL) --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs/eval/eval_t3.log 2>&1
+	$(PY) -u $(EVAL) --checkpoint $(CKPT) --configs baseline,dense,full --seq 2048 --train-log runs/train/log.jsonl > runs/eval/eval_t3.log 2>&1
 	@echo DONE eval-t3 -> runs/eval/eval_t3.log + runs/eval/summary.json  \(pass/fail verdicts are in summary.json\)
 
 # 5) NOT YET AUTHORIZED (ledger R3): only after controller review of the

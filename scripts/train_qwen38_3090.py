@@ -747,7 +747,7 @@ def main(argv=None) -> int:
     free_b, total_b = torch.cuda.mem_get_info(0)
     print(f"[gpu] {props.name} {props.total_memory / BYTES_PER_MIB:.0f} MiB "
           f"(free {free_b / BYTES_PER_MIB:.0f} MiB), torch {torch.__version__}", flush=True)
-    if not args.no_4bit and free_b < 21 * BYTES_PER_MIB ** 2:
+    if not args.no_4bit and free_b < 21 * 1024 * BYTES_PER_MIB:  # 21 GiB
         print("[gpu] WARNING: under 21 GiB free — the NF4 trunk alone needs ~16.5 GiB; "
               "close whatever else is on the GPU before this can fit", flush=True)
 

@@ -877,14 +877,9 @@ def build_gates(args, results: dict, determinism, probe, out_dir: Path,
         gates.append(_gate("h_mean", "skipped", None, H_FRACTION, "--train-log not given"))
         gates.append(_gate("max_share", "skipped", None, MAX_SHARE_GATE,
                            "--train-log not given"))
-    elif not Path(args.train_log).exists():
-        # A named-but-absent artifact is a failing gate, never a traceback:
-        # `make eval-t3` before/without `make train` must still produce a
-        # summary and exit 1 (same policy as every other absent input).
-        for name, thr in (("h_mean", H_FRACTION), ("max_share", MAX_SHARE_GATE)):
-            gates.append(_gate(name, "fail", None, thr,
-                               f"train log not found: {args.train_log}"))
     else:
+        # A named-but-absent log never reaches here: main() fails fast with a
+        # usage error before any GPU work (same policy as adapters.pt / init).
         try:
             gates.extend(train_log_gates(args.train_log))
         except (OSError, UnicodeDecodeError) as exc:
