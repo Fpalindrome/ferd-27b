@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 *.err
 *.log
+# HF gate token — never commit
+.env
+.env.*
+.emv

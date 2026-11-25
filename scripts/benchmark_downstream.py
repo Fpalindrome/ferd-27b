@@ -254,6 +254,21 @@ import builtins, sys
 DENY = set({deny!r})
 _real_import = builtins.__import__
 
+# Path sanitization first: the interpreter would otherwise inherit every
+# sys.path entry from the parent env (repo src/, site-packages .pth hooks).
+# Rebuild the minimal allowed path: stdlib + system/user site-packages
+# (numpy is a --user install on this box; the -I switch used to hide it and
+# silently killed EvalPlus tests' "import numpy").  Allowed-module *imports*
+# are still guarded by DENY below.
+import site as _site, os as _os
+site_dir = _os.path.join(sys.base_exec_prefix, "Lib", "site-packages")
+dlls = _os.path.join(sys.base_exec_prefix, "DLLs")
+user_site = _site.getusersitepackages()
+_allowed = [p for p in (getattr(sys, "_home", ""),
+                        _os.path.dirname(_os.__file__), dlls, site_dir,
+                        user_site) if p]
+sys.path[:] = [p for p in _allowed if _os.path.isdir(p)]
+
 def _guarded_import(name, *a, **k):
     root = name.split(".")[0]
     if root in DENY:
@@ -268,11 +283,14 @@ class _Restricted(dict):
 
 # Pre-import the stdlib HumanEval solutions legitimately need (typing pulls
 # sys, inspect pulls importlib — those roots are denied *after* this point,
-# so an allowed module's own transitive imports still resolve).
+# so an allowed module's own transitive imports still resolve).  numpy is
+# pre-imported for the same reason: EvalPlus test files import it, and
+# numpy/__init__.py's own `import os` would hit the deny-guard mid-import.
 for _m in ("typing", "math", "cmath", "itertools", "collections", "functools",
            "re", "statistics", "json", "string", "heapq", "bisect", "operator",
            "random", "decimal", "fractions", "copy", "enum", "dataclasses",
-           "textwrap", "unicodedata", "datetime", "time", "numbers", "array"):
+           "textwrap", "unicodedata", "datetime", "time", "numbers", "array",
+           "numpy"):
     try:
         _real_import(_m)
     except Exception:
@@ -306,7 +324,11 @@ def _run_sandboxed(candidate: str, tests: str, timeout: float = 10.0) -> tuple[b
         tst.write_text(tests, encoding="utf-8")
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-B", str(runner), str(cand), str(tst)],
+                # -S: no .pth execution at startup; -B: no bytecode writes.
+                # (No -I: isolated mode drops user-site — where numpy lives
+                # here — which silently broke EvalPlus test imports; sys.path
+                # is rebuilt inside the runner instead.)
+                [sys.executable, "-S", "-B", str(runner), str(cand), str(tst)],
                 cwd=td, timeout=timeout, capture_output=True, text=True)
         except subprocess.TimeoutExpired:
             return False, "timeout"
