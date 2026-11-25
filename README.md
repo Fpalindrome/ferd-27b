@@ -44,8 +44,9 @@ At each of the 16 wrapped layers, the block adds a small observation economy
 3. **Priors.** Three memory terms are subtracted from the score: a
    popularity prior from the learned N×N relational memory (unit-max
    renormalized), a win-rate EMA, and a causal token fatigue `F_t` — the
-   decayed cumsum of wins inside this very sequence, normalized so a token
-   starved of attention accumulates fatigue.
+   decayed cumsum of wins inside this very sequence, normalized
+   `F_t/(1 + mean F_t)` so fatigue cannot dominate the logits as the
+   sequence grows.
 4. **Greedy stance-repulsion top-2.** Two passes (pass 1 seeds fatigue, pass
    2 is final); each pick penalizes cosine redundancy with already-selected
    stances; deterministic lowest-index tie-break.
@@ -99,9 +100,12 @@ steps is the *mechanism*, not a free lunch: the routing economy is paid for
 in compute, not in auxiliary loss — and perplexity improved without anyone
 being penalized into balance.
 
-![N×N relational memory between expert stances](docs/assets/rel_mem.png)
+![Relational memory R between expert stances at eval: structurally zero (training-only state)](docs/assets/rel_mem.png)
 
-*The learned N×N relational memory between expert stances (eval diagnostics).*
+*The N×N relational memory between expert stances at eval time — structurally
+zero by construction (R is autopoietic state: reset before every pass, never
+written by an `eval()` forward, absent from `adapters.pt`), which is why
+`util_matrix.png` carries the routing evidence.*
 
 82 CPU tests pass (`python -m pytest -q`), and the `full` config is
 bit-identical across repeated eval passes: autopoietic state updates only
