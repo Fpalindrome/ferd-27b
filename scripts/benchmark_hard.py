@@ -50,9 +50,13 @@ for _p in (REPO_ROOT / "src", REPO_ROOT / "scripts"):
         sys.path.insert(0, str(_p))
 
 # cp1252 console codepage must never abort a multi-hour GPU run (see
-# benchmark_downstream.py header).
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# benchmark_downstream.py header). No-op where the stream is not a real file
+# (e.g. importing this module from an evaluation kernel).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 import benchmark_downstream as bd  # noqa: E402  (loader contract + helpers)
 import eval_ppl_qwen38 as ppl  # noqa: E402
@@ -173,6 +177,13 @@ def _norm_math(s: str) -> str:
     s = s.strip().strip(".").strip()
     s = s.replace("$", "")
     s = s.replace("\\left", "").replace("\\right", "")
+    # inner-space trim: tuple/interval answers differ only by delimiter spaces
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    # union spacing is parse-neutral: "a \cup ( b" == "a \cup(b"
+    s = re.sub(r"\s*\\cup\s*", r"\\cup", s)
+    # comma spacing is decoration: "a,\ b" == "a,b" in list/tuple answers
+    s = re.sub(r",\s+", ",", s)
     for dead in ("\\!", "\\,", "\\;", "\\:"):
         s = s.replace(dead, "")
     s = s.replace("~", " ")
@@ -262,8 +273,16 @@ def _sympy_expr(s: str):
     out = re.sub(r"\\(?:sin|cos|tan|sec|csc|cot|ln|log|exp|abs|floor|ceil)\b",
                  lambda m: m.group(0)[1:], out)
     out = out.replace("\\pi", "pi").replace("\\infty", "oo")
-    out = out.replace("\\gamma", "EulerGamma").replace("\\deg", "")
+    out = out.replace("\\gamma", "EulerGamma")
+    # 90^\circ and 90 are the same angle measure; the unit is grading noise
+    # ("\\degree" must go BEFORE "\\deg" or "90\\degree" turns into "90ree")
+    out = out.replace("^\\circ", "").replace("\\degree", "").replace("\\deg", "")
+    # numerator-only "\frac{7}" is a malformed macro: take its number
+    out = re.sub(r"\\frac\{([^{}]*)\}(?![\s{]*\\frac)", r"(\1)", out)
     out = re.sub(r"\\[a-zA-Z]+", "", out)
+    # "{" "}" are grouping noise now (sets were compared by _set_members
+    # before this fallback); leaving them would make "{-1}" a Python set
+    out = out.replace("{", "(").replace("}", ")")
     out = out.replace("^", "**")
     try:
         try:

@@ -51,9 +51,13 @@ for _p in (REPO_ROOT / "src", REPO_ROOT / "scripts"):
         sys.path.insert(0, str(_p))
 
 # cp1252 console codepage killed eval-t3 after a full pass (2026-11-22): no
-# printable glyph may abort a multi-hour GPU run.
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# printable glyph may abort a multi-hour GPU run. No-op where the stream is
+# not a real file (importing from an evaluation kernel).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 # Single source of truth for the load/install/adapters contract: the PPL eval
 # script's functions are import-safe (main() is __main__-guarded).

@@ -78,9 +78,12 @@ if str(REPO_ROOT / "src") not in sys.path:
 # A redirected PowerShell stdout inherits the ANSI console codepage (cp1252),
 # which cannot encode the "Σ" in the PPL/determinism lines and crashed eval-t3
 # *after* a full baseline pass (2026-11-22).  Pin UTF-8: no printable glyph may
-# kill a multi-hour GPU run.
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# kill a multi-hour GPU run.  No-op where the stream is not a real file.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 import ferd_moe  # noqa: E402
 from ferd_moe import find_decoder_layers, set_dense_only  # noqa: E402
