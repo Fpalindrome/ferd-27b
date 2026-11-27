@@ -22,9 +22,17 @@ Results: ``runs/eval/hard_benchmark.json`` + a markdown side-by-side table.
 Usage:
 
     python scripts/benchmark_hard.py                    # full suite
+    python scripts/benchmark_hard.py --phase gpqa       # one benchmark:
+                                                        # dense vs full, then
+                                                        # the comparison table
+    python scripts/benchmark_hard.py                    # re-run: finished
+                                                        # phases and items
+                                                        # resume from --out
     python scripts/benchmark_hard.py --limit-scale 0.1  # smoke (shrinks trials)
     python scripts/benchmark_hard.py --gpqa-dataset hendrydong/gpqa_diamond_mc \
         --gpqa-format lettered                          # gated-free mirror
+    python scripts/benchmark_hard.py --recover-log LOG  # seed progress from
+                                                        # a pre-checkpoint log
 """
 from __future__ import annotations
 
@@ -112,6 +120,22 @@ def parse_args(argv=None):
     p.add_argument("--needle-count", type=int, default=4)
     p.add_argument("--needle-trials", type=int, default=10)
     p.add_argument("--needle-max-new", type=int, default=128)
+    # checkpointing / partial runs
+    p.add_argument("--phase", default="all",
+                   help="comma list of math,gpqa,humaneval,needles (or 'all'); "
+                        "each requested phase runs both configs, checkpoints "
+                        "item-by-item into --out, then prints the comparison "
+                        "table for everything accumulated so far")
+    p.add_argument("--config", default="both", choices=("both", "dense", "full"),
+                   help="which adapter config(s) to run (default: both, so "
+                        "every phase comparison is complete)")
+    p.add_argument("--restart", action="store_true",
+                   help="ignore any --out progress, re-run everything fresh")
+    p.add_argument("--recover-log", metavar="PATH", default=None,
+                   help="seed --out progress from an older run's console log "
+                        "(pre-checkpoint runs); pass the SAME benchmark args "
+                        "used for that run; needles cannot be recovered "
+                        "(per-code hits are not in the log)")
     return p.parse_args(argv)
 
 
@@ -122,6 +146,126 @@ def scaled(n: int, scale: float) -> int:
 def _stop_ids(tok) -> tuple[int, ...]:
     eos = tok.eos_token_id
     return tuple(i for i in (eos,) if i is not None)
+
+
+# ---------------------------------------------------------------------------
+# Checkpointing — --out doubles as the resume file: every finished item is
+# persisted before the next one starts, so a kill costs at most the item in
+# flight, and a re-run resumes item-by-item (also across invocations: the
+# final payload keeps the same "progress" blob inside it).
+# ---------------------------------------------------------------------------
+def _fp(**kw) -> str:
+    import hashlib
+    return hashlib.sha1(json.dumps(kw, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _fp_math(args, n):
+    return _fp(phase="math", dataset=args.math_dataset, n=n,
+               max_new=args.math_max_new, seed=args.seed)
+
+
+def _fp_gpqa(args, n):
+    return _fp(phase="gpqa", dataset=args.gpqa_dataset, fmt=args.gpqa_format,
+               n=n, max_new=args.gpqa_max_new, seed=args.seed)
+
+
+def _fp_he(args, n):
+    return _fp(phase="humanevalplus", dataset=args.humanevalplus_dataset, n=n,
+               max_new=args.humanevalplus_max_new, seed=args.seed,
+               timeout=args.sandbox_timeout)
+
+
+def _fp_needles(args, trials):
+    return _fp(phase="needles", length=args.needle_context,
+               count=args.needle_count, trials=trials,
+               max_new=args.needle_max_new, seed=args.seed)
+
+
+def load_ckpt(path: Path) -> dict:
+    """Resume progress from --out (checkpoint format or finished payload)."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if isinstance(data, dict) and isinstance(data.get("progress"), dict):
+            return data["progress"]
+    return {}
+
+
+def save_ckpt(path: Path, progress: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"version": 1, "progress": progress}, indent=1),
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+def _prior_items(ctx, config, phase, fp, key) -> dict:
+    """Already-finished items of a phase, keyed by item index — only when
+    they form the contiguous 0..k prefix and the fingerprint matches."""
+    if ctx["args"].restart:
+        return {}
+    e = ctx["ckpt"].get(config, {}).get(phase)
+    if e and e.get("fp") == fp:
+        d = {it[key]: it for it in e.get("items", [])}
+        if set(d) == set(range(len(d))):
+            return d
+    return {}
+
+
+def _persist(ctx, config, phase, fp, items, total, extra=None) -> None:
+    entry = {"fp": fp, "items": items, "n_target": total}
+    if extra:
+        entry.update(extra)
+    ctx["ckpt"].setdefault(config, {})[phase] = entry
+    save_ckpt(ctx["ckpt_path"], ctx["ckpt"])
+
+
+def _drive(ctx, config, phase, fp, total, key, make, log) -> list:
+    """Shared item loop: resumed items replay from the checkpoint without
+    GPU, each fresh item (already printed by make) is persisted at once."""
+    prior = _prior_items(ctx, config, phase, fp, key)
+    items = []
+    for i in range(total):
+        if i in prior:
+            it = dict(prior[i])
+            print(f"{log(i, it)} [resume]", flush=True)
+        else:
+            it = make(i)
+            _persist(ctx, config, phase, fp, items + [it], total)
+        items.append(it)
+    return items
+
+
+def _summary(phase, entry) -> dict:
+    """Phase summary recomputed from checkpoint items (resumed + fresh)."""
+    items = entry["items"]
+    n = entry.get("n_target", len(items))
+    if phase == "needles":
+        count = entry.get("count") or (len(items[0]["ok"]) if items else 0)
+        all4 = sum(1 for it in items if all(it["ok"]))
+        per = [sum(1 for it in items
+                   if c < len(it["ok"]) and it["ok"][c])
+               for c in range(count)] if count else []
+        return {"trials": n, "done": len(items),
+                "context": entry.get("context"), "count": count,
+                "all4_hits": all4, "all4_recall": all4 / n if n else None,
+                "per_code_hits": per,
+                "per_code_recall": [h / n if n else 0 for h in per],
+                "items": items}
+    ok = sum(1 for it in items if it["ok"])
+    if phase == "humanevalplus":
+        return {"n": n, "passed": ok, "pass_at_1": ok / n if n else None,
+                "items": items}
+    key = "solved" if phase == "math" else "correct"
+    return {"n": n, key: ok, "accuracy": ok / n if n else None,
+            "items": items}
+
+
+def _results_from(progress: dict) -> dict:
+    return {config: {name: _summary(name, e) for name, e in phases.items()}
+            for config, phases in progress.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -334,9 +478,9 @@ def phase_math(ctx, config) -> dict:
     n = scaled(min(len(ds), args.math_n), args.limit_scale)
     tok = ctx["tokenizer"]
     stop_ids = _stop_ids(tok)
-    solved = 0
-    items = []
-    for idx in range(n):
+    fp = _fp_math(args, n)
+
+    def make(idx):
         row = ds[idx]
         ids = tok(MATH_PROMPT.format(problem=row["problem"]),
                   return_tensors="pt").input_ids
@@ -348,14 +492,18 @@ def phase_math(ctx, config) -> dict:
             nums = bd._NUM_RE.findall(text)
             pred = nums[-1] if nums else None
         ok = math_equal(row["answer"], pred) if pred else False
-        solved += ok
-        items.append({"idx": idx, "ok": bool(ok),
-                      "gold": str(row["answer"])[:80],
-                      "pred": (pred or "")[:80]})
+        it = {"idx": idx, "ok": bool(ok), "gold": str(row["answer"])[:80],
+              "pred": (pred or "")[:80]}
         print(f"[math] {config} {idx + 1}/{n} "
               f"{'SOLVED' if ok else 'WRONG'} gold={str(row['answer'])[:32]!r} "
               f"pred={(pred or '')[:32]!r}", flush=True)
-    return {"n": n, "solved": solved, "accuracy": solved / n, "items": items}
+        return it
+
+    items = _drive(ctx, config, "math", fp, n, "idx", make,
+                   lambda i, it: f"[math] {config} {i + 1}/{n} "
+                   f"{'SOLVED' if it['ok'] else 'WRONG'} "
+                   f"gold={it['gold'][:32]!r} pred={it['pred'][:32]!r}")
+    return _summary("math", {"items": items, "n_target": n})
 
 
 # ---------------------------------------------------------------------------
@@ -487,9 +635,9 @@ def phase_gpqa(ctx, config) -> dict:
     n = scaled(len(items_ds), args.limit_scale)
     tok = ctx["tokenizer"]
     stop_ids = _stop_ids(tok)
-    correct = 0
-    details = []
-    for idx in range(n):
+    fp = _fp_gpqa(args, n)
+
+    def make(idx):
         item = items_ds[idx]
         ids = tok(item["prompt"], return_tensors="pt").input_ids
         gen, _, _, _ = bd.generate_greedy(ctx["model"], ids, args.gpqa_max_new,
@@ -497,14 +645,18 @@ def phase_gpqa(ctx, config) -> dict:
         text = bd.decode_text(tok, gen)
         letter = extract_letter(text)
         ok = letter == item["gold"]
-        correct += ok
-        details.append({"idx": idx, "gold": item["gold"], "pred": letter,
-                        "ok": bool(ok), "out": text[:160]})
+        it = {"idx": idx, "gold": item["gold"], "pred": letter,
+              "ok": bool(ok), "out": text[:160]}
         print(f"[gpqa] {config} {idx + 1}/{n} "
               f"{'CORRECT' if ok else 'WRONG'} gold={item['gold']} "
               f"pred={letter}", flush=True)
-    return {"n": n, "correct": correct, "accuracy": correct / n,
-            "items": details}
+        return it
+
+    items = _drive(ctx, config, "gpqa", fp, n, "idx", make,
+                   lambda i, it: f"[gpqa] {config} {i + 1}/{n} "
+                   f"{'CORRECT' if it['ok'] else 'WRONG'} gold={it['gold']} "
+                   f"pred={it['pred']}")
+    return _summary("gpqa", {"items": items, "n_target": n})
 
 
 # ---------------------------------------------------------------------------
@@ -519,9 +671,9 @@ def phase_humanevalplus(ctx, config) -> dict:
     tok = ctx["tokenizer"]
     stop_ids = _stop_ids(tok)
     stops = ("\nclass ", "\ndef ", "\nif __name__", "```", "\n# ")
-    passed = 0
-    details = []
-    for idx in range(n):
+    fp = _fp_he(args, n)
+
+    def make(idx):
         row = ds[idx]
         ids = tok(row["prompt"], return_tensors="pt").input_ids
         gen, _, _, _ = bd.generate_greedy(ctx["model"], ids,
@@ -533,12 +685,16 @@ def phase_humanevalplus(ctx, config) -> dict:
         candidate = row["prompt"] + completion
         ok, why = bd._run_sandboxed(candidate, row["test"],
                                     timeout=args.sandbox_timeout)
-        passed += ok
-        details.append({"idx": idx, "task_id": row["task_id"], "ok": bool(ok),
-                        "why": "" if ok else why})
+        it = {"idx": idx, "task_id": row["task_id"], "ok": bool(ok),
+              "why": "" if ok else why}
         print(f"[humaneval+] {config} {idx + 1}/{n} {row['task_id']} "
               f"{'PASS' if ok else 'FAIL: ' + why}", flush=True)
-    return {"n": n, "passed": passed, "pass_at_1": passed / n, "items": details}
+        return it
+
+    items = _drive(ctx, config, "humanevalplus", fp, n, "idx", make,
+                   lambda i, it: f"[humaneval+] {config} {i + 1}/{n} "
+                   f"{it['task_id']} {'PASS' if it['ok'] else 'FAIL: ' + it['why']}")
+    return _summary("humanevalplus", {"items": items, "n_target": n})
 
 
 # ---------------------------------------------------------------------------
@@ -574,29 +730,34 @@ def phase_needles(ctx, config) -> dict:
     trials = scaled(args.needle_trials, args.limit_scale)
     stop_ids = _stop_ids(tok)
     rng = random.Random(args.seed + length + 7 * count)  # identical for both configs
-    all4_hits = 0
-    per_code = [0] * count
+    fp = _fp_needles(args, trials)
+    extra = {"context": length, "count": count}
+    prior = _prior_items(ctx, config, "needles", fp, "trial")
     items = []
     for t in range(trials):
+        # always build the prompt: the rng sequence must match a fresh run
         ids, codes = _multi_needle_prompt(ctx, rng, length, count)
-        gen, _, _, _ = bd.generate_greedy(ctx["model"], torch.tensor([ids]),
-                                          args.needle_max_new, stop_ids,
-                                          ctx["device"])
-        text = bd.decode_text(tok, gen)
-        oks = [c in text for c in codes]
-        hit = all(oks)
-        all4_hits += hit
-        per_code = [a + b for a, b in zip(per_code, oks)]
-        items.append({"trial": t, "codes": codes, "ok": oks,
-                      "out": text[:240]})
-        print(f"[needle] {config} ctx={length} trial={t + 1}/{trials} "
-              f"{'ALL-4 HIT' if hit else 'MISS'} "
-              f"({sum(oks)}/{count} codes) {codes}", flush=True)
-    return {"trials": trials, "context": length, "count": count,
-            "all4_hits": all4_hits, "all4_recall": all4_hits / trials,
-            "per_code_hits": per_code,
-            "per_code_recall": [h / trials for h in per_code],
-            "items": items}
+        if t in prior:
+            it = dict(prior[t])
+            print(f"[needle] {config} ctx={length} trial={t + 1}/{trials} "
+                  f"{sum(it['ok'])}/{count} codes [resume]", flush=True)
+        else:
+            gen, _, _, _ = bd.generate_greedy(ctx["model"], torch.tensor([ids]),
+                                              args.needle_max_new, stop_ids,
+                                              ctx["device"])
+            text = bd.decode_text(tok, gen)
+            oks = [c in text for c in codes]
+            hit = all(oks)
+            it = {"trial": t, "codes": codes, "ok": oks,
+                  "out": text[:240]}
+            print(f"[needle] {config} ctx={length} trial={t + 1}/{trials} "
+                  f"{'ALL-4 HIT' if hit else 'MISS'} "
+                  f"({sum(oks)}/{count} codes) {codes}", flush=True)
+            items.append(it)
+            _persist(ctx, config, "needles", fp, items, trials, extra)
+            continue
+        items.append(it)
+    return _summary("needles", {"items": items, "n_target": trials, **extra})
 
 
 # ---------------------------------------------------------------------------
@@ -612,29 +773,199 @@ def _mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
+def _cell(results, config, phase, key, agg=None):
+    s = results.get(config, {}).get(phase)
+    if not s:
+        return None
+    return agg(s[key]) if agg is not None else s.get(key)
+
+
 def build_table(results: dict) -> str:
+    """Side-by-side over whatever phases each config has finished; rows with
+    no data yet are omitted, a lone config shows '—' for the missing side."""
     rows = []
 
-    def add(label, getter, fmt="{:.4f}", pct=False):
-        d, f = getter(results["dense"]), getter(results["full"])
+    def add(label, phase, key, pct=False, agg=None):
+        d = _cell(results, "dense", phase, key, agg)
+        f = _cell(results, "full", phase, key, agg)
+        if d is None and f is None:
+            return
         dd = _delta(d, f)
-        s = (lambda v: "—" if v is None else (f"{v * 100:.1f}%" if pct else fmt.format(v)))
+        s = (lambda v: "—" if v is None else
+             (f"{v * 100:.1f}%" if pct else f"{v:.4f}"))
         rows.append((label, s(d), s(f), "—" if dd is None else
                      (f"{dd * 100:+.1f}pp" if pct else f"{dd:+.4g}")))
 
-    add("MATH-500 accuracy", lambda r: r["math"]["accuracy"], pct=True)
-    if "gpqa" in results["dense"]:
-        add("GPQA-diamond accuracy", lambda r: r["gpqa"]["accuracy"], pct=True)
-    add("HumanEval+ pass@1", lambda r: r["humanevalplus"]["pass_at_1"], pct=True)
-    add("Multi-needle all-4 recall @16k",
-        lambda r: r["needles"]["all4_recall"], pct=True)
-    add("Per-code hit rate (avg of 4)",
-        lambda r: _mean(r["needles"]["per_code_recall"]), pct=True)
+    add("MATH-500 accuracy", "math", "accuracy", pct=True)
+    add("GPQA-diamond accuracy", "gpqa", "accuracy", pct=True)
+    add("HumanEval+ pass@1", "humanevalplus", "pass_at_1", pct=True)
+    add("Multi-needle all-4 recall @16k", "needles", "all4_recall", pct=True)
+    add("Per-code hit rate (avg of 4)", "needles", "per_code_recall",
+        pct=True, agg=_mean)
 
     lines = ["", "| Metric | dense | full | delta (full − dense) |",
              "|---|---:|---:|---:|"]
     lines += [f"| {a} | {b} | {c} | {d} |" for a, b, c, d in rows]
     return "\n".join(lines)
+
+
+def _delta_payload(results: dict) -> dict:
+    out = {}
+
+    def put(label, phase, key, agg=None):
+        dd = _delta(_cell(results, "dense", phase, key, agg),
+                    _cell(results, "full", phase, key, agg))
+        if dd is not None:
+            out[label] = dd
+
+    put("math_accuracy", "math", "accuracy")
+    put("gpqa_accuracy", "gpqa", "accuracy")
+    put("humanevalplus_pass_at_1", "humanevalplus", "pass_at_1")
+    put("needle_all4_recall", "needles", "all4_recall")
+    put("needle_per_code_recall_mean", "needles", "per_code_recall", agg=_mean)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase registry + recovery from a pre-checkpoint run's log
+# ---------------------------------------------------------------------------
+PHASE_ORDER = ("math", "gpqa", "humanevalplus", "needles")
+PHASE_FNS = {"math": phase_math, "gpqa": phase_gpqa,
+             "humanevalplus": phase_humanevalplus, "needles": phase_needles}
+PHASE_ALIAS = {p: p for p in PHASE_ORDER}
+PHASE_ALIAS.update({"humaneval": "humanevalplus", "humaneval+": "humanevalplus",
+                    "needle": "needles", "math-500": "math"})
+
+
+def _parse_phases(spec: str) -> list[str]:
+    spec = spec.strip().lower()
+    if spec == "all":
+        return list(PHASE_ORDER)
+    want = set()
+    for tok in (t.strip() for t in spec.split(",")):
+        if not tok:
+            continue
+        if tok == "all":
+            return list(PHASE_ORDER)
+        name = PHASE_ALIAS.get(tok)
+        if name is None:
+            raise SystemExit(f"[bench] unknown --phase {tok!r} "
+                             "(math,gpqa,humaneval,needles or all)")
+        want.add(name)
+    return [p for p in PHASE_ORDER if p in want]
+
+
+def _recover_from_log(path, args, ck, gpqa_items) -> dict:
+    """Seed checkpoint entries from an old run's console log (runs predating
+    per-item checkpoints).  The log carries each item's verdict — accuracy is
+    exact; gold/pred are the log's truncated copies.  Pass the SAME benchmark
+    arguments the original run used (they feed the phase fingerprints).
+    Needle trials cannot be recovered: per-code hits are not in the log."""
+    import ast
+    from datasets import load_dataset
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    RE_MATH = re.compile(
+        r"\[math\] (\w+) (\d+)/(\d+) (SOLVED|WRONG) gold=(.*?) pred=(.+)$")
+    RE_GPQA = re.compile(
+        r"\[gpqa\] (\w+) (\d+)/(\d+) (CORRECT|WRONG) gold=(\S+) pred=(\S+)$")
+    RE_HE = re.compile(
+        r"\[humaneval\+\] (\w+) (\d+)/(\d+) (\S+) (PASS|FAIL)(.*)$")
+    got: dict = {}
+    totals: dict = {}
+    needle_lines = 0
+    for line in text.splitlines():
+        line = line.strip()
+        m = RE_MATH.match(line)
+        if m:
+            config, i, total, verdict, gold_r, pred_r = m.groups()
+            try:
+                gold, pred = ast.literal_eval(gold_r), ast.literal_eval(pred_r)
+            except Exception:
+                continue
+            key = (config, "math")
+            got.setdefault(key, {})[int(i) - 1] = {
+                "idx": int(i) - 1, "ok": verdict == "SOLVED",
+                "gold": str(gold)[:80], "pred": str(pred)[:80],
+                "recovered": True}
+            totals[key] = int(total)
+            continue
+        m = RE_GPQA.match(line)
+        if m:
+            config, i, total, verdict, gold, pred = m.groups()
+            key = (config, "gpqa")
+            got.setdefault(key, {})[int(i) - 1] = {
+                "idx": int(i) - 1, "gold": gold,
+                "pred": None if pred == "None" else pred,
+                "ok": verdict == "CORRECT", "recovered": True}
+            totals[key] = int(total)
+            continue
+        m = RE_HE.match(line)
+        if m:
+            config, i, total, tid, verdict, why = m.groups()
+            key = (config, "humanevalplus")
+            got.setdefault(key, {})[int(i) - 1] = {
+                "idx": int(i) - 1, "task_id": tid, "ok": verdict == "PASS",
+                "why": re.sub(r"^:\s*", "", why), "recovered": True}
+            totals[key] = int(total)
+            continue
+        if line.startswith("[needle]"):
+            needle_lines += 1
+    ds_math = load_dataset(args.math_dataset, split="test")
+    ds_he = load_dataset(args.humanevalplus_dataset, split="test")
+    n_math = scaled(min(len(ds_math), args.math_n), args.limit_scale)
+    n_he = scaled(min(len(ds_he), args.humanevalplus_n), args.limit_scale)
+    n_gpqa = scaled(len(gpqa_items), args.limit_scale) if gpqa_items else None
+    fps = {"math": (n_math, _fp_math(args, n_math)),
+           "gpqa": ((n_gpqa, _fp_gpqa(args, n_gpqa)) if n_gpqa else (None, None)),
+           "humanevalplus": (n_he, _fp_he(args, n_he))}
+    if needle_lines:
+        print(f"[recover] {needle_lines} needle log lines ignored: per-code "
+              "hits are not in the log — needles re-run fresh", flush=True)
+    for (config, phase), d in sorted(got.items()):
+        n, fp = fps[phase]
+        if not n:
+            continue
+        if totals[(config, phase)] != n or len(d) > n:
+            print(f"[recover] {config}/{phase}: log total "
+                  f"{totals[(config, phase)]} != target {n} — skipped "
+                  "(pass the original run's args)", file=sys.stderr, flush=True)
+            continue
+        idxs = sorted(d)
+        if idxs != list(range(len(idxs))):
+            print(f"[recover] {config}/{phase}: non-contiguous progress — "
+                  "skipped", file=sys.stderr, flush=True)
+            continue
+        items = [d[i] for i in idxs]
+        e = ck.get(config, {}).get(phase)
+        if e and e.get("fp") == fp and len(e.get("items", [])) >= len(items):
+            continue  # a real (per-item) checkpoint is already ahead
+        ck.setdefault(config, {})[phase] = {"fp": fp, "items": items,
+                                            "n_target": n}
+        print(f"[recover] {config}/{phase}: seeded {len(items)}/{n} items "
+              "from log", flush=True)
+    return ck
+
+
+def write_payload(ctx, meta, requested, configs, t_start) -> dict:
+    """Persist everything accumulated so far (checkpoint doubles as the final
+    payload once every phase is done)."""
+    results = _results_from(ctx["ckpt"])
+    payload = {
+        "meta": {**meta,
+                 "phases_requested": list(requested),
+                 "configs": list(configs),
+                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                 "wall_s": round(time.time() - t_start, 1)},
+        "results": results,
+        "delta": _delta_payload(results),
+        "progress": ctx["ckpt"],
+    }
+    out_path = ctx["ckpt_path"]
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    tmp.replace(out_path)
+    print(f"[bench] wrote {out_path}", flush=True)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -704,67 +1035,54 @@ def main(argv=None) -> int:
     ctx = {"model": model, "tokenizer": tokenizer, "args": args,
            "device": device, "filler_stream": filler.to(device),
            "gpqa_items": gpqa_items}
+    ctx["ckpt_path"] = Path(args.out)
+    ctx["ckpt_path"].parent.mkdir(parents=True, exist_ok=True)
+    ctx["ckpt"] = {} if args.restart else load_ckpt(ctx["ckpt_path"])
+    if args.recover_log:
+        ctx["ckpt"] = _recover_from_log(args.recover_log, args, ctx["ckpt"],
+                                        gpqa_items)
+        save_ckpt(ctx["ckpt_path"], ctx["ckpt"])
 
-    phases = [("math", phase_math), ("humanevalplus", phase_humanevalplus),
-              ("needles", phase_needles)]
-    if not args.skip_gpqa:
-        phases.insert(1, ("gpqa", phase_gpqa))
-    results: dict[str, dict] = {c: {} for c in CONFIGS}
-    t_start = time.time()
-    for config in CONFIGS:
-        bd.set_config(ctx, config)
-        for name, fn in phases:
-            print(f"[bench] ===== {config} / {name} =====", flush=True)
-            results[config][name] = fn(ctx, config)
-            torch.cuda.empty_cache()
-
-    payload = {
-        "meta": {
-            "checkpoint": str(args.checkpoint),
-            "adapters": str(adapters_path),
-            "adapters_step": ameta.get("step"),
-            "init": str(init_path),
-            "seed": args.seed,
-            "git": bd._git_sha(),
-            "gpu": props.name,
-            "torch": torch.__version__,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "wall_s": round(time.time() - t_start, 1),
-            "configs": list(CONFIGS),
-            "decoding": "greedy (argmax, temperature=0)",
-            "datasets": {
-                "math": args.math_dataset,
-                "gpqa": args.gpqa_dataset if not args.skip_gpqa else None,
-                "gpqa_format": args.gpqa_format,
-                "humanevalplus": args.humanevalplus_dataset,
-                "needle_context": args.needle_context,
-                "needle_count": args.needle_count,
-            },
-        },
-        "results": results,
-        "delta": {
-            "math_accuracy": _delta(results["dense"]["math"]["accuracy"],
-                                    results["full"]["math"]["accuracy"]),
-            **({} if args.skip_gpqa else {
-                "gpqa_accuracy": _delta(results["dense"]["gpqa"]["accuracy"],
-                                        results["full"]["gpqa"]["accuracy"])}),
-            "humanevalplus_pass_at_1": _delta(
-                results["dense"]["humanevalplus"]["pass_at_1"],
-                results["full"]["humanevalplus"]["pass_at_1"]),
-            "needle_all4_recall": _delta(results["dense"]["needles"]["all4_recall"],
-                                         results["full"]["needles"]["all4_recall"]),
-            "needle_per_code_recall_mean": _delta(
-                _mean(results["dense"]["needles"]["per_code_recall"]),
-                _mean(results["full"]["needles"]["per_code_recall"])),
+    want = _parse_phases(args.phase)
+    if args.skip_gpqa and "gpqa" in want:
+        print("[bench] --skip-gpqa drops gpqa from the requested phases",
+              file=sys.stderr, flush=True)
+        want = [p for p in want if p != "gpqa"]
+    configs = CONFIGS if args.config == "both" else (args.config,)
+    meta = {
+        "checkpoint": str(args.checkpoint),
+        "adapters": str(adapters_path),
+        "adapters_step": ameta.get("step"),
+        "init": str(init_path),
+        "seed": args.seed,
+        "git": bd._git_sha(),
+        "gpu": props.name,
+        "torch": torch.__version__,
+        "decoding": "greedy (argmax, temperature=0)",
+        "recovered_from_log": bool(args.recover_log),
+        "datasets": {
+            "math": args.math_dataset,
+            "gpqa": args.gpqa_dataset if not args.skip_gpqa else None,
+            "gpqa_format": args.gpqa_format,
+            "humanevalplus": args.humanevalplus_dataset,
+            "needle_context": args.needle_context,
+            "needle_count": args.needle_count,
         },
     }
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
-    tmp.replace(out_path)
-    print(f"[bench] wrote {out_path}", flush=True)
-    print(build_table(results), flush=True)
+    t_start = time.time()
+    for name in want:
+        # phase-first: dense + full back to back, so every benchmark run
+        # ends with its own comparison table printed
+        for config in configs:
+            bd.set_config(ctx, config)
+            print(f"[bench] ===== {config} / {name} =====", flush=True)
+            PHASE_FNS[name](ctx, config)
+            torch.cuda.empty_cache()
+        results = write_payload(ctx, meta, want, configs, t_start)
+        print(build_table(results), flush=True)
+    if not want:  # --recover-log with --phase none-style bookkeeping run
+        results = write_payload(ctx, meta, want, configs, t_start)
+        print(build_table(results), flush=True)
     return 0
 
 
